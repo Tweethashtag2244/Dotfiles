@@ -1,0 +1,4 @@
+# Colon-free persistent DRM symlink for AMD Radeon 780M iGPU (0000:06:00.0).
+# Aquamarine splits AQ_DRM_DEVICES on ':', so /dev/dri/by-path/pci-0000:06:00.0-card
+# fails to canonicalize and aborts Hyprland startup.
+SUBSYSTEM=="drm", ENV{DEVTYPE}=="drm_minor", KERNEL=="card[0-9]*", KERNELS=="0000:06:00.0", SUBSYSTEMS=="pci", SYMLINK+="dri/amd-igpu"

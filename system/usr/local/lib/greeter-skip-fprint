@@ -1,0 +1,10 @@
+#!/bin/bash
+# One-shot PAM helper for manual password override (docked mode / sensor unreachable).
+# Returns 0 only when the greeter UI writes the flag, skipping pam_fprintd.so straight
+# to pam_unix.so (password required). Can only tighten auth, never bypass it.
+flag=/run/greetd-state/skip-fprint
+if [[ -f $flag ]]; then
+  rm -f "$flag"
+  exit 0
+fi
+exit 1

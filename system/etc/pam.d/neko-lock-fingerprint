@@ -1,0 +1,4 @@
+#%PAM-1.0
+# neko lock screen fingerprint auth (1 try per PAM call; Service.qml enforces 5-attempt lockout)
+auth     required  pam_fprintd.so max-tries=1 timeout=30
+account  required  pam_unix.so

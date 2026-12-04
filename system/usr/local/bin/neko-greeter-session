@@ -1,0 +1,15 @@
+#!/bin/bash
+export AQ_DRM_DEVICES=/dev/dri/amd-igpu
+export LIBVA_DRIVER_NAME=radeonsi
+export VDPAU_DRIVER=radeonsi
+export AMD_VULKAN_ICD=RADV
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json
+export __GLX_VENDOR_LIBRARY_NAME=mesa
+export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+export QT_QPA_PLATFORM=wayland
+export HOME="${XDG_RUNTIME_DIR:-/tmp}/greeter-home"
+export XDG_CONFIG_HOME="$HOME/.config"
+export XDG_STATE_HOME="$HOME/.local/state"
+export XDG_CACHE_HOME="$HOME/.cache"
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+exec /usr/bin/start-hyprland -- -c /etc/greetd/neko-greeter/hyprland.lua
