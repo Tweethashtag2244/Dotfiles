@@ -1,0 +1,18 @@
+# QML / JS / Python caches
+*.qmlc
+*.jsc
+.qmlls.ini
+**/__pycache__/
+*.py[cod]
+
+# Compiled binaries & build outputs
+neko-shell/core/target/
+neko-shell/aggregator/neko-aggregated
+*.so
+
+# Editor / OS clutter
+*.bak
+*.swp
+*.swo
+*~
+.DS_Store
