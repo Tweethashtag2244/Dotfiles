@@ -1,0 +1,68 @@
+# Starship prompt themed to match neko-shell (cyan/purple/magenta/green dark glass palette)
+add_newline = false
+command_timeout = 500
+
+format = """
+$username\
+$hostname\
+$directory\
+$git_branch\
+$git_status\
+$python\
+$rust\
+$nodejs\
+$cmd_duration\
+$line_break\
+$character"""
+
+[username]
+show_always = true
+style_user = "bold #54d6f3"
+style_root = "bold #f9515d"
+format = "[$user]($style)"
+
+[hostname]
+ssh_only = false
+style = "bold #9071f4"
+format = "[@](#8a91a6)[$hostname]($style) "
+
+[directory]
+style = "bold #dfe2ef"
+truncation_length = 3
+truncation_symbol = "…/"
+read_only = " 󰌾"
+read_only_style = "#f9515d"
+
+[git_branch]
+symbol = " "
+style = "bold #f265b5"
+format = "on [$symbol$branch]($style) "
+
+[git_status]
+style = "bold #e9f941"
+format = '([\[$all_status$ahead_behind\]]($style) )'
+
+[python]
+symbol = " "
+style = "#37f499"
+format = "via [$symbol$version]($style) "
+
+[rust]
+symbol = " "
+style = "#f7a26c"
+format = "via [$symbol$version]($style) "
+
+[nodejs]
+symbol = " "
+style = "#37f499"
+format = "via [$symbol$version]($style) "
+
+[cmd_duration]
+min_time = 2000
+style = "#8a91a6"
+format = "took [$duration]($style)"
+
+[character]
+success_symbol = "[❯](bold #37f499)"
+error_symbol = "[❯](bold #f9515d)"
+vimcmd_symbol = "[❮](bold #54d6f3)"

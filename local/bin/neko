@@ -1,0 +1,5 @@
+#!/bin/bash
+# Installed by neko-shell's install.sh: runs the neko command from the checkout
+export NEKO_PATH="/home/evie/neko-shell"
+export PATH="$NEKO_PATH/bin:$PATH"
+exec "$NEKO_PATH/bin/neko" "$@"
