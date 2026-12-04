@@ -1,0 +1,566 @@
+#!/bin/bash
+
+# neko:summary=Print the Antigravity CLI usage and quota record as JSON
+# neko:args=[--force] [--limits-only]
+# neko:hidden=true
+
+exec python3 - "$@" <<'PY'
+import datetime
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+args = sys.argv[1:]
+force = "--force" in args
+limits_only = "--limits-only" in args
+
+home = os.path.expanduser("~")
+agy_home = os.environ.get("ANTIGRAVITY_HOME") or os.path.join(home, ".gemini", "antigravity-cli")
+brain_dir = os.path.join(agy_home, "brain")
+history_path = os.path.join(agy_home, "history.jsonl")
+onboarding_path = os.path.join(agy_home, "cache", "onboarding.json")
+
+cache_root = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(home, ".cache"), "neko", "agent-usage")
+os.makedirs(cache_root, exist_ok=True)
+limits_cache_path = os.path.join(cache_root, "antigravity-limits.json")
+stats_cache_path = os.path.join(cache_root, "antigravity-stats.json")
+file_cache_path = os.path.join(cache_root, "antigravity-file-cache.json")
+
+PROBE_REUSE_ACTIVE_SECONDS = 120.0
+PROBE_REUSE_IDLE_SECONDS = 600.0
+STATS_LIMITS_ONLY_REUSE_SECONDS = 300.0
+FILE_CACHE_VERSION = 1
+
+
+def find_agy_bin():
+    for candidate in [
+        shutil.which("agy"),
+        os.path.join(home, ".local", "bin", "agy"),
+        os.path.join(agy_home, "bin", "agy"),
+    ]:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def read_json_file(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def write_json_atomic(path, obj):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, separators=(",", ":"))
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def parse_iso_local_date(ts):
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone().strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+
+def parse_ms_local_date(ms):
+    try:
+        dt = datetime.datetime.fromtimestamp(float(ms) / 1000.0, tz=datetime.timezone.utc)
+        return dt.astimezone().strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+
+def empty_transcript_state():
+    return {
+        "ino": 0,
+        "mtime_ns": 0,
+        "size": 0,
+        "offset": 0,
+        "last_model": "",
+        "has_activity": False,
+        "prompts_by_day": {},
+        "tokens_by_day_model": {},
+        "total_prompts_nodate": 0,
+        "tokens_nodate_model": {},
+    }
+
+
+def add_bucket(target_map, key, inp, out, cache_read, cache_create):
+    b = target_map.get(key)
+    if b is None:
+        b = [0, 0, 0, 0]
+        target_map[key] = b
+    b[0] += inp
+    b[1] += out
+    b[2] += cache_read
+    b[3] += cache_create
+
+
+def update_transcript_cache(path, cached):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None, False
+
+    if (
+        isinstance(cached, dict)
+        and cached.get("ino") == st.st_ino
+        and cached.get("size") == st.st_size
+        and cached.get("mtime_ns") == st.st_mtime_ns
+    ):
+        return cached, False
+
+    incremental = (
+        isinstance(cached, dict)
+        and cached.get("ino") == st.st_ino
+        and 0 <= int(cached.get("offset") or 0) <= st.st_size
+        and st.st_size >= int(cached.get("size") or 0)
+    )
+    state = cached if incremental else empty_transcript_state()
+    start_offset = int(state.get("offset") or 0) if incremental else 0
+
+    try:
+        with open(path, "rb") as f:
+            if start_offset > 0:
+                f.seek(start_offset)
+            data = f.read()
+    except OSError:
+        return state if incremental else None, False
+
+    # Only advance offset through the last complete newline so partial writes are retried cleanly
+    last_nl = data.rfind(b"\n")
+    if last_nl < 0:
+        if incremental:
+            state["mtime_ns"] = st.st_mtime_ns
+            state["size"] = st.st_size
+            return state, True
+        chunk = data
+        new_offset = start_offset + len(data)
+    else:
+        chunk = data[: last_nl + 1]
+        new_offset = start_offset + last_nl + 1
+
+    last_model = str(state.get("last_model") or "")
+    prompts_by_day = state["prompts_by_day"]
+    tokens_by_day_model = state["tokens_by_day_model"]
+    tokens_nodate_model = state["tokens_nodate_model"]
+
+    for raw_line in chunk.splitlines():
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            entry = json.loads(raw_line)
+        except Exception:
+            continue
+        if not isinstance(entry, dict):
+            continue
+
+        day_str = parse_iso_local_date(entry.get("created_at"))
+        entry_type = str(entry.get("type") or "")
+        model = str(entry.get("model") or "").strip()
+        if model:
+            last_model = model
+
+        if entry_type == "USER_INPUT":
+            state["has_activity"] = True
+            if day_str:
+                prompts_by_day[day_str] = int(prompts_by_day.get(day_str) or 0) + 1
+            else:
+                state["total_prompts_nodate"] = int(state.get("total_prompts_nodate") or 0) + 1
+
+        inp = int(entry.get("input_tokens") or 0)
+        out = int(entry.get("output_tokens") or 0)
+        cache_read = int(entry.get("cache_read_tokens") or 0)
+        cache_create = int(entry.get("cache_creation_tokens") or 0)
+        if inp or out or cache_read or cache_create:
+            state["has_activity"] = True
+            key = model or last_model or "antigravity"
+            if day_str:
+                day_map = tokens_by_day_model.setdefault(day_str, {})
+                add_bucket(day_map, key, inp, out, cache_read, cache_create)
+            else:
+                add_bucket(tokens_nodate_model, key, inp, out, cache_read, cache_create)
+
+    state["ino"] = st.st_ino
+    state["mtime_ns"] = st.st_mtime_ns
+    state["size"] = st.st_size
+    state["offset"] = new_offset
+    state["last_model"] = last_model
+    return state, True
+
+
+def collect_local_stats():
+    now_local = datetime.datetime.now().astimezone()
+    today_str = now_local.strftime("%Y-%m-%d")
+
+    if limits_only and not force:
+        cached = read_json_file(stats_cache_path)
+        if cached and cached.get("day") == today_str:
+            age = time.time() - float(cached.get("at") or 0)
+            if 0 <= age < STATS_LIMITS_ONLY_REUSE_SECONDS and isinstance(cached.get("stats"), dict):
+                return cached["stats"]
+
+    raw_fc = read_json_file(file_cache_path)
+    if not raw_fc or raw_fc.get("version") != FILE_CACHE_VERSION or not isinstance(raw_fc.get("transcripts"), dict):
+        file_cache = {"version": FILE_CACHE_VERSION, "transcripts": {}}
+    else:
+        file_cache = raw_fc
+    cached_transcripts = file_cache["transcripts"]
+    cache_dirty = False
+
+    recent_dates = [(now_local.date() - datetime.timedelta(days=offset)).strftime("%Y-%m-%d") for offset in range(6, -1, -1)]
+    recent_by_day = {d: 0 for d in recent_dates}
+
+    model_usage = {}
+    today_tokens_by_model = {}
+    active_dates = set()
+    today_sessions = set()
+    all_sessions = set()
+    today_prompts = 0
+    total_prompts = 0
+    today_total_tokens = 0
+    transcript_convs = set()
+
+    def add_model_tokens(model_id, inp, out, cache_read, cache_create, day_str):
+        nonlocal today_total_tokens
+        total = inp + out + cache_read + cache_create
+        if total <= 0:
+            return
+        key = model_id or "antigravity"
+        bucket = model_usage.setdefault(
+            key,
+            {
+                "inputTokens": 0,
+                "outputTokens": 0,
+                "cacheReadInputTokens": 0,
+                "cacheCreationInputTokens": 0,
+            },
+        )
+        bucket["inputTokens"] += inp
+        bucket["outputTokens"] += out
+        bucket["cacheReadInputTokens"] += cache_read
+        bucket["cacheCreationInputTokens"] += cache_create
+
+        if day_str:
+            active_dates.add(day_str)
+            if day_str in recent_by_day:
+                recent_by_day[day_str] += total
+            if day_str == today_str:
+                today_total_tokens += total
+                today_tokens_by_model[key] = today_tokens_by_model.get(key, 0) + total
+
+    live_paths = set()
+    if os.path.isdir(brain_dir):
+        pattern = os.path.join(brain_dir, "*", ".system_generated", "logs", "transcript.jsonl")
+        for transcript_path in sorted(glob.glob(pattern)):
+            live_paths.add(transcript_path)
+            parts = transcript_path.split(os.sep)
+            conv_id = parts[-4] if len(parts) >= 4 else transcript_path
+            transcript_convs.add(conv_id)
+
+            state, dirty = update_transcript_cache(transcript_path, cached_transcripts.get(transcript_path))
+            if state is None:
+                continue
+            if dirty:
+                cached_transcripts[transcript_path] = state
+                cache_dirty = True
+
+            if state.get("has_activity"):
+                all_sessions.add(conv_id)
+
+            total_prompts += int(state.get("total_prompts_nodate") or 0)
+            for day_str, count in (state.get("prompts_by_day") or {}).items():
+                c = int(count or 0)
+                if c <= 0:
+                    continue
+                total_prompts += c
+                active_dates.add(day_str)
+                if day_str == today_str:
+                    today_prompts += c
+                    today_sessions.add(conv_id)
+
+            for day_str, day_map in (state.get("tokens_by_day_model") or {}).items():
+                for model_id, vals in (day_map or {}).items():
+                    if not isinstance(vals, list) or len(vals) < 4:
+                        continue
+                    add_model_tokens(model_id, int(vals[0]), int(vals[1]), int(vals[2]), int(vals[3]), day_str)
+                    if day_str == today_str:
+                        today_sessions.add(conv_id)
+
+            for model_id, vals in (state.get("tokens_nodate_model") or {}).items():
+                if not isinstance(vals, list) or len(vals) < 4:
+                    continue
+                add_model_tokens(model_id, int(vals[0]), int(vals[1]), int(vals[2]), int(vals[3]), None)
+
+    # Prune deleted conversations from cache
+    stale_keys = [k for k in cached_transcripts if k not in live_paths]
+    if stale_keys:
+        for k in stale_keys:
+            del cached_transcripts[k]
+        cache_dirty = True
+
+    if cache_dirty:
+        write_json_atomic(file_cache_path, file_cache)
+
+    if os.path.isfile(history_path):
+        try:
+            with open(history_path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(entry, dict) or entry.get("type") == "slash_command":
+                        continue
+                    conv_id = str(entry.get("conversationId") or "")
+                    if conv_id and conv_id in transcript_convs:
+                        continue
+                    day_str = parse_ms_local_date(entry.get("timestamp"))
+                    total_prompts += 1
+                    if conv_id:
+                        all_sessions.add(conv_id)
+                    if day_str:
+                        active_dates.add(day_str)
+                        if day_str == today_str:
+                            today_prompts += 1
+                            if conv_id:
+                                today_sessions.add(conv_id)
+        except OSError:
+            pass
+
+    sorted_dates = sorted(active_dates)
+    stats = {
+        "todayPrompts": today_prompts,
+        "todaySessions": len(today_sessions),
+        "todayTotalTokens": today_total_tokens,
+        "todayTokensByModel": today_tokens_by_model,
+        "recentDays": [{"date": d, "messageCount": recent_by_day[d]} for d in recent_dates],
+        "totalPrompts": total_prompts,
+        "totalSessions": len(all_sessions),
+        "activeDays": len(sorted_dates),
+        "activeDates": sorted_dates,
+        "modelUsage": model_usage,
+    }
+    write_json_atomic(stats_cache_path, {"day": today_str, "at": time.time(), "stats": stats})
+    return stats
+
+
+def short_group_name(name):
+    low = name.lower()
+    if "gemini" in low:
+        return "Gemini"
+    if "claude" in low and "gpt" in low:
+        return "Claude/GPT"
+    if "claude" in low:
+        return "Claude"
+    if "gpt" in low:
+        return "GPT"
+    cleaned = name.replace(" Models", "").replace(" models", "").strip()
+    return cleaned or "Quota"
+
+
+def short_window_tag(window, bucket_name):
+    w = str(window or "").lower()
+    bn = str(bucket_name or "").lower()
+    if w == "5h" or "five hour" in bn or "5-hour" in bn or "5h" in bn:
+        return ("5h", 0)
+    if w == "weekly" or "week" in bn or "7-day" in bn:
+        return ("7d", 1)
+    if w == "monthly" or "month" in bn:
+        return ("30d", 2)
+    return (w or "limit", 3)
+
+
+def parse_usage_json(payload):
+    groups = (((payload or {}).get("command") or {}).get("data") or {}).get("groups")
+    if not isinstance(groups, list):
+        return []
+    out = []
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        gname = str(group.get("name") or "")
+        short_g = short_group_name(gname)
+        buckets = group.get("buckets")
+        if not isinstance(buckets, list):
+            continue
+        parsed_buckets = []
+        for b in buckets:
+            if not isinstance(b, dict):
+                continue
+            rem = b.get("remaining_fraction")
+            if rem is None:
+                continue
+            try:
+                rem_f = max(0.0, min(1.0, float(rem)))
+            except Exception:
+                continue
+            used = round(1.0 - rem_f, 4)
+            tag, order = short_window_tag(b.get("window"), b.get("name"))
+            title = f"{short_g} {tag}"
+            label = f"{gname} ({tag})" if gname else title
+            reset_time = str(b.get("reset_time") or "")
+            parsed_buckets.append((order, {
+                "title": title,
+                "label": label,
+                "percent": used,
+                "resetsAt": reset_time,
+            }))
+        parsed_buckets.sort(key=lambda item: item[0])
+        for _, entry in parsed_buckets:
+            out.append(entry)
+    return out
+
+
+def collect_limits(agy_bin, is_running):
+    now_s = time.time()
+    reuse_window = PROBE_REUSE_ACTIVE_SECONDS if is_running else PROBE_REUSE_IDLE_SECONDS
+    cached = read_json_file(limits_cache_path)
+    if cached and not force:
+        fetched_at_s = float(cached.get("fetchedAt") or 0) / 1000.0
+        cached_limits = cached.get("limits")
+        if isinstance(cached_limits, list) and cached_limits and 0 <= (now_s - fetched_at_s) < reuse_window:
+            return {
+                "limits": cached_limits,
+                "stale": False,
+                "fetchedAt": int(cached.get("fetchedAt") or 0),
+                "status": "",
+                "help": "",
+                "retry": False,
+            }
+
+    if not agy_bin:
+        return {
+            "limits": [],
+            "stale": False,
+            "fetchedAt": 0,
+            "status": "Antigravity unavailable",
+            "help": "agy not found in PATH",
+            "retry": False,
+        }
+
+    try:
+        proc = subprocess.run(
+            [agy_bin, "-p", "/usage", "--output-format", "json", "--print-timeout", "25s"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            raw = proc.stdout.strip()
+            idx = raw.find("{")
+            if idx >= 0:
+                payload = json.loads(raw[idx:])
+                limits = parse_usage_json(payload)
+                if limits:
+                    fetched_ms = int(time.time() * 1000)
+                    write_json_atomic(limits_cache_path, {"fetchedAt": fetched_ms, "limits": limits})
+                    return {
+                        "limits": limits,
+                        "stale": False,
+                        "fetchedAt": fetched_ms,
+                        "status": "",
+                        "help": "",
+                        "retry": False,
+                    }
+        err_msg = (proc.stderr or proc.stdout or "").strip()
+        if "not logged in" in err_msg.lower() or "login" in err_msg.lower():
+            return {
+                "limits": cached.get("limits", []) if cached else [],
+                "stale": True,
+                "fetchedAt": int(cached.get("fetchedAt") or 0) if cached else 0,
+                "status": "Waiting for auth",
+                "help": "Run `agy` to sign in to Antigravity.",
+                "retry": False,
+            }
+    except Exception:
+        pass
+
+    if cached and isinstance(cached.get("limits"), list) and cached["limits"]:
+        return {
+            "limits": cached["limits"],
+            "stale": True,
+            "fetchedAt": int(cached.get("fetchedAt") or 0),
+            "status": "",
+            "help": "",
+            "retry": True,
+        }
+
+    return {
+        "limits": [],
+        "stale": True,
+        "fetchedAt": 0,
+        "status": "",
+        "help": "Couldn't reach Antigravity quota right now. Retrying shortly.",
+        "retry": True,
+    }
+
+
+agy_bin = find_agy_bin()
+is_running = False
+try:
+    is_running = subprocess.run(["pgrep", "-x", "agy"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+except Exception:
+    pass
+
+stats = collect_local_stats()
+lim = collect_limits(agy_bin, is_running)
+
+onboarded = False
+if os.path.isfile(onboarding_path):
+    ob = read_json_file(onboarding_path)
+    onboarded = bool(ob and ob.get("onboardingComplete"))
+
+has_data = stats["totalPrompts"] > 0 or stats["totalSessions"] > 0 or bool(stats["modelUsage"]) or bool(lim["limits"])
+ready = bool(agy_bin) and (onboarded or has_data)
+
+if not agy_bin and not has_data:
+    tier_label = ""
+else:
+    tier_label = "Active · CLI" if is_running else "CLI"
+
+record = {
+    "schemaVersion": 1,
+    "id": "antigravity",
+    "name": "Antigravity",
+    "updatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "ready": ready,
+    "hasLocalStats": True,
+    "hasPromptStats": True,
+    "tierLabel": tier_label,
+    "usageStatusText": lim["status"],
+    "authHelpText": lim["help"],
+    "limits": lim["limits"],
+    "limitsStale": lim["stale"],
+    "limitsFetchedAt": lim["fetchedAt"],
+}
+if lim["retry"]:
+    record["retryAdvised"] = True
+record.update(stats)
+
+print(json.dumps(record, separators=(",", ":")))
+PY
