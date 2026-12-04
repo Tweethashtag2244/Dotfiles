@@ -1,0 +1,175 @@
+#!/bin/bash
+
+# neko:summary=Build, verify, or reload the 1:1 finger-tracked Hyprland swipe plugin
+# neko:args=<build|ensure|reload|status>
+# neko:examples=neko-swipe-plugin build|neko-swipe-plugin ensure|neko-swipe-plugin status
+
+set -euo pipefail
+
+NEKO_PATH=${NEKO_PATH:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)}
+SRC="$NEKO_PATH/default/hypr/plugins/neko-swipe/main.cpp"
+OUT_DIR="$HOME/.local/lib/hyprland"
+LEGACY_OUT="$OUT_DIR/neko-swipe.so"
+STAMP="$OUT_DIR/neko-swipe.abi"
+PATH_STAMP="$OUT_DIR/neko-swipe.path"
+VERSION_H="/usr/include/hyprland/src/version.h"
+
+strip_patch() {
+  local v=$1
+  if [[ $v == *.* ]]; then
+    printf '%s' "${v%.*}"
+  else
+    printf '%s' "$v"
+  fi
+}
+
+header_abi() {
+  [[ -r $VERSION_H ]] || return 1
+  local commit aq hu hg hc hlg
+  commit=$(awk -F'"' '/^#define[[:space:]]+GIT_COMMIT_HASH[[:space:]]+/ {print $2; exit}' "$VERSION_H")
+  aq=$(awk -F'"' '/^#define[[:space:]]+AQUAMARINE_VERSION[[:space:]]+/ {print $2; exit}' "$VERSION_H")
+  hu=$(awk -F'"' '/^#define[[:space:]]+HYPRUTILS_VERSION[[:space:]]+/ {print $2; exit}' "$VERSION_H")
+  hg=$(awk -F'"' '/^#define[[:space:]]+HYPRGRAPHICS_VERSION[[:space:]]+/ {print $2; exit}' "$VERSION_H")
+  hc=$(awk -F'"' '/^#define[[:space:]]+HYPRCURSOR_VERSION[[:space:]]+/ {print $2; exit}' "$VERSION_H")
+  hlg=$(awk -F'"' '/^#define[[:space:]]+HYPRLANG_VERSION[[:space:]]+/ {print $2; exit}' "$VERSION_H")
+  [[ -n $commit && -n $aq && -n $hu && -n $hg && -n $hc && -n $hlg ]] || return 1
+  printf '%s_aq_%s_hu_%s_hg_%s_hc_%s_hlg_%s\n' \
+    "$commit" "$(strip_patch "$aq")" "$(strip_patch "$hu")" \
+    "$(strip_patch "$hg")" "$(strip_patch "$hc")" "$(strip_patch "$hlg")"
+}
+
+current_abi() {
+  if command -v hyprctl >/dev/null 2>&1; then
+    hyprctl version 2>/dev/null | awk -F': ' '/^Version ABI string:/ {print $2; exit}'
+  fi
+}
+
+source_hash() {
+  sha256sum "$SRC" | awk '{print substr($1, 1, 8)}'
+}
+
+# Use an ABI- and source-versioned filename so glibc's DF_1_NODELETE pin on any
+# previously dlopen'd plugin never shadows a newly built .so at the same path.
+target_path() {
+  local abi=$1
+  local hash
+  hash=$(source_hash)
+  printf '%s/neko-swipe-%s-%s.so\n' "$OUT_DIR" "$abi" "$hash"
+}
+
+is_loaded() {
+  command -v hyprctl >/dev/null 2>&1 && hyprctl plugin list 2>/dev/null | grep -q 'Plugin neko-swipe'
+}
+
+build_plugin() {
+  local abi=${1:-}
+  [[ -n $abi ]] || abi=$(header_abi || current_abi || true)
+  if [[ -z $abi ]]; then
+    echo "Unable to determine Hyprland ABI string" >&2
+    return 1
+  fi
+
+  mkdir -p "$OUT_DIR"
+  local out tmp old_path=""
+  out=$(target_path "$abi")
+  tmp="$out.tmp.$$"
+  [[ -f $PATH_STAMP ]] && old_path=$(<"$PATH_STAMP")
+
+  # shellcheck disable=SC2046
+  g++ -shared -fPIC -O2 -std=c++23 -Wall -Wextra -Wno-unused-parameter \
+    $(pkg-config --cflags hyprland) \
+    "$SRC" -o "$tmp"
+  mv -f "$tmp" "$out"
+  printf '%s\n' "$abi" > "$STAMP"
+  printf '%s\n' "$out" > "$PATH_STAMP"
+
+  # Prune stale unversioned or older ABI/source builds (keep currently loaded path until unloaded)
+  rm -f "$LEGACY_OUT"
+  local f
+  for f in "$OUT_DIR"/neko-swipe-*.so; do
+    [[ -e $f ]] || continue
+    if [[ $f != "$out" && $f != "$old_path" ]]; then
+      rm -f "$f"
+    fi
+  done
+
+  echo "Built $out"
+}
+
+reload_plugin() {
+  if ! command -v hyprctl >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local out=${1:-}
+  [[ -n $out ]] || { [[ -f $PATH_STAMP ]] && out=$(<"$PATH_STAMP"); }
+  [[ -n $out && -f $out ]] || return 1
+
+  # Unload any existing neko-swipe instance (old path or current path)
+  local f
+  for f in "$LEGACY_OUT" "$OUT_DIR"/neko-swipe-*.so; do
+    [[ -e $f || $f == "$LEGACY_OUT" ]] || continue
+    hyprctl plugin unload "$f" >/dev/null 2>&1 || true
+  done
+
+  hyprctl plugin load "$out"
+
+  # Now safe to clean any older .so files that are no longer loaded
+  for f in "$OUT_DIR"/neko-swipe-*.so; do
+    [[ -e $f ]] || continue
+    [[ $f == "$out" ]] || rm -f "$f"
+  done
+}
+
+ensure_plugin() {
+  local abi hdr_abi saved="" saved_path="" out=""
+  abi=$(current_abi || true)
+  hdr_abi=$(header_abi || true)
+
+  # If pacman upgraded Hyprland headers on disk before a reboot, do not build/load
+  # against mismatched headers into the still-running older compositor.
+  if [[ -n $abi && -n $hdr_abi && $abi != "$hdr_abi" ]]; then
+    return 0
+  fi
+
+  local target_abi=${abi:-$hdr_abi}
+  [[ -n $target_abi ]] || return 0
+  out=$(target_path "$target_abi")
+  [[ -f $STAMP ]] && saved=$(<"$STAMP")
+  [[ -f $PATH_STAMP ]] && saved_path=$(<"$PATH_STAMP")
+
+  if [[ ! -f $out || "$SRC" -nt "$out" || "$target_abi" != "$saved" || "$out" != "$saved_path" ]]; then
+    build_plugin "$target_abi"
+    if command -v hyprctl >/dev/null 2>&1 && hyprctl version >/dev/null 2>&1; then
+      reload_plugin "$out" >/dev/null 2>&1 || true
+    fi
+  elif command -v hyprctl >/dev/null 2>&1 && hyprctl version >/dev/null 2>&1; then
+    if ! is_loaded; then
+      hyprctl plugin load "$out" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+status_plugin() {
+  local saved_path=""
+  [[ -f $PATH_STAMP ]] && saved_path=$(<"$PATH_STAMP")
+  echo "Source:       $SRC"
+  echo "Binary:       ${saved_path:-none} ($( [[ -n $saved_path && -f $saved_path ]] && echo present || echo missing ))"
+  echo "Hyprland ABI: $(current_abi || echo unknown)"
+  echo "Header ABI:   $(header_abi || echo unknown)"
+  echo "Built ABI:    $( [[ -f $STAMP ]] && cat "$STAMP" || echo none )"
+  if command -v hyprctl >/dev/null 2>&1; then
+    hyprctl plugin list 2>/dev/null || true
+  fi
+}
+
+case ${1:-status} in
+  build)  build_plugin ;;
+  ensure) ensure_plugin ;;
+  reload) build_plugin && reload_plugin ;;
+  status) status_plugin ;;
+  *)
+    echo "Usage: neko-swipe-plugin <build|ensure|reload|status>" >&2
+    exit 1
+    ;;
+esac
