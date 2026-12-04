@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "id": "neko.network",
+  "name": "Network",
+  "version": "1.0.0",
+  "author": "Neko",
+  "description": "Wi-Fi list and connection state",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Network",
+    "description": "Wi-Fi list and connection state",
+    "category": "Network",
+    "allowMultiple": false,
+    "schema": [
+      {
+        "key": "showSsid",
+        "type": "boolean",
+        "label": "Show network name",
+        "description": "The Wi-Fi network's name beside the icon",
+        "defaultValue": true
+      }
+    ]
+  }
+}

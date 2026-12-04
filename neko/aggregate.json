@@ -1,0 +1,19 @@
+{
+  "enabled": true,
+  "includeWifi": true,
+  "autoIntercept": true,
+  "minInterceptBytes": 2097152,
+  "streamsPerUplink": 4,
+  "defaultDownloadDir": "/home/evie/Downloads",
+  "apiAddr": "127.0.0.1:17420",
+  "httpProxyAddr": "127.0.0.1:17421",
+  "autoProxyAddr": "127.0.0.1:17424",
+  "socksStripedAddr": "127.0.0.1:17422",
+  "socksStickyAddr": "127.0.0.1:17423",
+  "syncSystemProxy": true,
+  "uplinks": {
+    "enp8s0f3u1": {
+      "enabled": true
+    }
+  }
+}
