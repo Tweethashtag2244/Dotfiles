@@ -4,6 +4,10 @@
 
 local machine = require("configs.machine")
 hl.env("NEKO_PATH", machine.neko)
+local current_path = os.getenv("PATH") or "/usr/local/bin:/usr/bin"
+if not (":" .. current_path .. ":"):find(":" .. machine.neko .. "/bin:", 1, true) then
+  hl.env("PATH", machine.neko .. "/bin:" .. current_path)
+end
 hl.env("AQ_DRM_DEVICES", "/dev/dri/amd-igpu")
 hl.env("LIBVA_DRIVER_NAME", "radeonsi")
 hl.env("VDPAU_DRIVER", "radeonsi")

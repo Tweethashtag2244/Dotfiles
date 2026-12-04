@@ -27,7 +27,8 @@ Personal Arch Linux desktop dotfiles and adapted `neko-shell` configuration tune
 | `systemd/user/` | `~/.config/systemd/user/` | `neko-wired-priority.service` and `neko-aggregate.service` |
 | `local/` | `~/.local/` | `bin/` wrappers (`moonfin`, `neko`, `neko-fetch`, `roblox`, `roblox-dgpu`), `share/applications/` CUDA-guard desktop overrides, `share/org.moonfin.linux/mpv.conf` |
 | `zen/user.js` | `~/.config/zen/<profile>/user.js` | Zen Browser auto-scroll, touchpad gestures, AMD VA-API, and local Multi-Link extension prefs |
-| `system/` | `/` (`/etc`, `/usr/local`) | GRUB, `mkinitcpio.conf`, NVIDIA RTD3 modprobe/udev/`nvidia-rtd3-rebind`, AMD iGPU udev symlink, zram + sysctl VM tuning, Bluetooth `AutoEnable`, `greetd` + PAM stacks |
+| `system/` | `/` (`/etc`, `/usr/local`) | GRUB, `mkinitcpio.conf`, `makepkg.conf` (`!debug`), NVIDIA RTD3 modprobe/udev/`nvidia-rtd3-rebind`, AMD iGPU udev symlink, zram + sysctl VM tuning, Bluetooth `AutoEnable`, `greetd` + PAM stacks |
+| `patches/` | Reference patches | [`strata-nvml-d3cold`](patches/strata-nvml-d3cold/README.md) — releasing NVML FDs on LLM unload so RTX 4060 returns to `D3cold` |
 | `nvim/`, `.gnupg/` | `~/.config/nvim/`, `~/.gnupg/` | Neovim and GnuPG agent configs |
 
 ## Building Compiled Components
@@ -45,5 +46,14 @@ cd ~/neko-shell/core && cargo build --release
 cd ~/neko-shell/aggregator && go build -o neko-aggregated .
 systemctl --user enable --now neko-wired-priority.service neko-aggregate.service
 ```
+
+## System Services & Hardware Notes
+
+- **Enabled system units/timers**: `greetd`, `grub-btrfsd`, `NetworkManager`, `bluetooth`, `rtkit-daemon`, `power-profiles-daemon`, `nvidia-{suspend,resume,hibernate,rtd3-rebind}`, `sshd`, `systemd-timesyncd`, `snapper-timeline.timer`, `snapper-cleanup.timer`, `paccache.timer`.
+- **Enabled user services**: `neko-wired-priority.service`, `neko-aggregate.service`.
+- **Power profile defaults**: `~/.local/state/neko/powerprofiles/ac` = `balanced`, `battery` = `power-saver`.
+- **ELAN touch fingerprint (`04f3:0c4b`)**: Uses AUR `libfprint-tod`, `libfprint-2-tod1-elan`, and `openssl-1.1` (replacing stock `libfprint`).
+- **GTK 3/4 dark theme**: Uses `adw-gtk-theme` (`adw-gtk3` / `adw-gtk3-dark` in `/usr/share/themes` or `~/.local/share/themes`).
+- **Windows dual-boot clock**: `timedatectl set-local-rtc 1` prevents 5h30m timezone skew across boots.
 
 > **Note:** Paths in systemd units, `.desktop` files, `hypr/configs/machine.lua`, `kitty/kitty.conf`, and `vicinae/settings.json` reference `/home/evie` to match the local machine; adjust the username if deploying on another account. See [`neko-shell/ADAPTATION_SUMMARY.md`](neko-shell/ADAPTATION_SUMMARY.md) for the complete chronological engineering log.
