@@ -1,0 +1,174 @@
+#!/bin/bash
+
+# neko:summary=Start or stop neko-shell as this Hyprland session's desktop shell
+# neko:args=<start|stop|restart|theme>
+
+# Machine-specific settings live in ~/.config/neko/env, sourced when present:
+#   NEKO_QUICKSHELL  Quickshell binary to run (default: quickshell)
+#   NEKO_THEME       theme from themes/ to start with (default: neko)
+#   NEKO_WALLPAPER   image to use until a background has been picked
+#   NEKO_REPLACES    command that stops the shell neko takes over from
+#   NEKO_RESTORES    command that brings that shell back on stop
+#   NEKO_THEME_APPS  apps that follow the theme: any of kitty btop tmux gtk
+
+env_file=$HOME/.config/neko/env
+if [[ -f $env_file ]]; then
+  set -a
+  source "$env_file"
+  set +a
+fi
+
+export NEKO_PATH=${NEKO_PATH:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)}
+export PATH="$NEKO_PATH/bin:$PATH"
+
+state=$HOME/.local/state/neko/current
+
+# The shell reads its theme from state
+render_theme() {
+  local theme=$(cat "$state/theme.name" 2> /dev/null)
+  theme=${theme:-${NEKO_THEME:-neko}}
+
+  # Your own themes win over the ones that ship with neko
+  local source=$HOME/.config/neko/themes/$theme
+  if [[ ! -d $source ]]; then
+    source=$NEKO_PATH/themes/$theme
+  fi
+
+  rm -rf "$state/next-theme"
+  mkdir -p "$state/next-theme"
+  cp -r "$source/." "$state/next-theme/"
+  neko-theme-set-templates
+  rm -rf "$state/theme"
+  mv "$state/next-theme" "$state/theme"
+  echo "$theme" > "$state/theme.name"
+}
+
+ensure_theme() {
+  if [[ ! -f $state/theme/colors.toml ]]; then
+    render_theme
+  fi
+}
+
+# Re-render the theme and hand it to the running shell, no restart needed
+apply_theme() {
+  render_theme
+  neko-shell shell applyTheme "$(base64 -w 0 "$state/theme/colors.toml")" "$(base64 -w 0 "$state/theme/shell.toml")" > /dev/null
+  neko-theme-apps
+  neko-hook theme-set "$(cat "$state/theme.name")"
+  echo "theme $(cat "$state/theme.name") applied"
+}
+
+ensure_background() {
+  if [[ ! -e $state/background && -n $NEKO_WALLPAPER && -f $NEKO_WALLPAPER ]]; then
+    ln -sfn "$NEKO_WALLPAPER" "$state/background"
+  fi
+}
+
+# The launcher, shell and clipboard watchers started from this checkout, and
+# nothing else that merely mentions it (an editor with a QML file open)
+neko_pids() {
+  local pid
+  for pid in $(pgrep -f -- "$NEKO_PATH/bin/neko-launch-shell\$|-p $NEKO_PATH/shell\$|--watch $NEKO_PATH/shell/plugins/"); do
+    if (( pid != $$ )); then
+      echo "$pid"
+    fi
+  done
+}
+
+# Blur, layer rules and keys from default/hypr/neko.lua. Runtime only:
+# `hyprctl reload` restores your config, unless it loads neko.lua itself.
+load_hyprland_rules() {
+  hyprctl eval "dofile('$NEKO_PATH/default/hypr/neko.lua')" > /dev/null
+}
+
+# Through Hyprland, so the shell outlives this command like any autostarted shell
+launch() {
+  local command="env NEKO_PATH=$NEKO_PATH NEKO_QUICKSHELL=${NEKO_QUICKSHELL:-quickshell} PATH=$NEKO_PATH/bin:\$PATH neko-launch-shell"
+  hyprctl dispatch "hl.dsp.exec_cmd(\"$command\")" > /dev/null
+}
+
+start() {
+  if [[ -n $(neko_pids) ]]; then
+    echo "neko-shell is already running"
+    touch "$XDG_RUNTIME_DIR/neko-active"
+    load_hyprland_rules
+    return
+  fi
+
+  ensure_theme
+  ensure_background
+
+  if [[ -n $NEKO_REPLACES ]]; then
+    eval "$NEKO_REPLACES"
+  fi
+
+  launch
+  touch "$XDG_RUNTIME_DIR/neko-active"
+  load_hyprland_rules
+  # Ensure 1:1 finger-tracked swipe plugin matches current Hyprland ABI
+  neko-swipe-plugin ensure > /dev/null 2>&1 || true
+  # Rotation is a transient timer, so it needs arming again after a reboot
+  neko-wallpaper auto resume
+  # So are the clock's: timers and alarms ring again, and those missed while
+  # logged out get their notice
+  neko-clock schedule > /dev/null 2>&1 || true
+  # Both halves of the connection timed in the background, for the network panel
+  neko-netlegs start > /dev/null 2>&1 || true
+  # The display profile that fits, applied as displays come and go
+  neko-display-profile start > /dev/null 2>&1 || true
+  # The launcher's server, so it opens at once; its own unit when it ships one
+  if command -v vicinae > /dev/null; then
+    systemctl --user start vicinae.service > /dev/null 2>&1 || setsid -f vicinae server --replace > /dev/null 2>&1
+  fi
+  setsid -f neko-wallpaper warm
+  neko-hook session-start
+  echo "neko-shell started"
+}
+
+# Reload the shell's code and re-render the theme, leaving everything else alone
+restart() {
+  local pids=$(neko_pids)
+  if [[ -n $pids ]]; then
+    kill $pids 2> /dev/null
+    # A new instance refuses to start while the old one is still around
+    for _ in {1..50}; do
+      [[ -z $(neko_pids) ]] && break
+      sleep 0.1
+    done
+  fi
+
+  render_theme
+  neko-theme-apps
+  launch
+  load_hyprland_rules
+  echo "neko-shell restarted"
+}
+
+stop() {
+  local pids=$(neko_pids)
+  if [[ -n $pids ]]; then
+    kill $pids 2> /dev/null
+  fi
+  neko-netlegs stop > /dev/null 2>&1 || true
+  neko-display-profile stop > /dev/null 2>&1 || true
+
+  # Without the flag a reload gives the media keys back to your own binds
+  rm -f "$XDG_RUNTIME_DIR/neko-active"
+  hyprctl reload > /dev/null
+
+  if [[ -n $NEKO_RESTORES ]]; then
+    eval "$NEKO_RESTORES"
+  fi
+  echo "neko-shell stopped"
+}
+
+case $1 in
+  start) start ;;
+  stop) stop ;;
+  restart) restart ;;
+  theme) apply_theme ;;
+  *)
+    echo "Usage: neko-session <start|stop|restart|theme>" >&2
+    exit 1
+    ;;
+esac

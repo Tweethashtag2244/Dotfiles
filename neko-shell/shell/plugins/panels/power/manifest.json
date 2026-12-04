@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "id": "neko.power",
+  "name": "Power",
+  "version": "1.0.0",
+  "author": "Neko",
+  "description": "Battery, power profile, and system stats",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Power",
+    "description": "Battery, power profile, and system stats",
+    "category": "System",
+    "allowMultiple": false,
+    "schema": [
+      {
+        "key": "showPercentage",
+        "type": "boolean",
+        "label": "Show percentage",
+        "description": "The battery's charge as a number",
+        "defaultValue": true
+      }
+    ]
+  }
+}

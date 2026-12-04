@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "neko.control-center",
+  "name": "Control center",
+  "version": "1.0.0",
+  "author": "Neko",
+  "description": "Quick toggles, sliders, weather and wallpaper behind the cat button",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Control center",
+    "description": "Quick toggles, sliders, weather and wallpaper behind the cat button",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "schema": [
+      {
+        "key": "hideButton",
+        "type": "boolean",
+        "label": "Hide the button",
+        "description": "Take no space on the bar; open it from the clock instead",
+        "defaultValue": false
+      }
+    ]
+  }
+}

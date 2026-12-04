@@ -1,0 +1,268 @@
+#!/bin/bash
+
+# neko:summary=Sync display refresh rates and lid sleep policy with AC or battery power
+# neko:args=[--power <ac|battery>] [--lid-event]
+# neko:examples=neko power-sync | neko power-sync --power battery | neko power-sync --power ac
+
+# Windows-like power & lid behavior:
+#   - On AC: internal OLED @ 120Hz, external monitor @ highest refresh rate (e.g. 75Hz),
+#     hold handle-lid-switch inhibitor so closing the lid never suspends, while turning
+#     the internal OLED completely off (disabled when docked; DPMS off + wake guards when undocked).
+#   - On battery: internal OLED @ 60Hz, external monitor @ 60Hz, release AC lid inhibitor
+#     so closing the lid turns off the panel and suspends (even when docked).
+
+set -u
+
+AC_AWAKE_UNIT=neko-ac-lid-awake
+MANUAL_AWAKE_UNIT=neko-lid-awake
+BL_SAVED_FLAG="${XDG_RUNTIME_DIR:-/tmp}/neko-lid-bl-saved"
+LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/neko-power-sync.lock"
+
+forced_power=""
+lid_event=0
+
+while (( $# > 0 )); do
+  case "$1" in
+    --power)
+      [[ $# -ge 2 ]] || exit 1
+      forced_power="$2"
+      shift 2
+      ;;
+    --lid-event)
+      lid_event=1
+      shift
+      ;;
+    *)
+      echo "Usage: neko-power-sync [--power <ac|battery>] [--lid-event]" >&2
+      exit 1
+      ;;
+  esac
+done
+
+exec {lock_fd}>"$LOCK_FILE"
+flock -w 5 "$lock_fd" || exit 0
+
+detect_on_ac() {
+  if [[ $forced_power == "ac" ]]; then
+    return 0
+  elif [[ $forced_power == "battery" ]]; then
+    return 1
+  fi
+
+  local psy
+  for psy in /sys/class/power_supply/*; do
+    [[ -f $psy/type && -f $psy/online ]] || continue
+    if [[ $(< "$psy/type") == "Mains" && $(< "$psy/online") == "1" ]]; then
+      return 0
+    fi
+  done
+
+  if [[ $(busctl get-property org.freedesktop.UPower /org/freedesktop/UPower org.freedesktop.UPower OnBattery 2>/dev/null) == "b false" ]]; then
+    return 0
+  fi
+
+  return 1
+}
+
+lid_is_closed() {
+  grep -qis closed /proc/acpi/button/lid/*/state 2>/dev/null
+}
+
+ac_inhibitor_on() {
+  systemctl --user is-active --quiet "$AC_AWAKE_UNIT.service" && return 0
+  systemd-run --user --quiet --collect --unit="$AC_AWAKE_UNIT" \
+    systemd-inhibit --what=handle-lid-switch --who=neko-ac-power \
+    --why="Stay awake on AC power with lid closed" --mode=block sleep infinity
+}
+
+ac_inhibitor_off() {
+  systemctl --user stop "$AC_AWAKE_UNIT.service" 2>/dev/null || true
+}
+
+manual_awake_active() {
+  systemctl --user is-active --quiet "$MANUAL_AWAKE_UNIT.service"
+}
+
+save_and_zero_backlight() {
+  local dev
+  dev=$(neko-hw-display 2>/dev/null || true)
+  [[ -n $dev ]] || return 0
+  if [[ ! -f $BL_SAVED_FLAG ]]; then
+    brightnessctl -q -d "$dev" -s set 0 2>/dev/null || true
+    touch "$BL_SAVED_FLAG"
+  fi
+}
+
+restore_backlight_if_saved() {
+  [[ -f $BL_SAVED_FLAG ]] || return 0
+  local dev
+  dev=$(neko-hw-display 2>/dev/null || true)
+  if [[ -n $dev ]]; then
+    brightnessctl -q -d "$dev" -r 2>/dev/null || true
+  fi
+  rm -f "$BL_SAVED_FLAG"
+}
+
+on_ac=0
+if detect_on_ac; then
+  on_ac=1
+fi
+
+# 1. Sync AC lid-switch inhibitor (only when not simulating with --power)
+if [[ -z $forced_power ]]; then
+  if (( on_ac )); then
+    ac_inhibitor_on
+  else
+    ac_inhibitor_off
+  fi
+fi
+
+# Without an active Hyprland compositor, inhibitor sync alone is enough
+monitors=$(hyprctl monitors all -j 2>/dev/null) || exit 0
+internal=$(jq -r '[.[] | select(.name | test("^(eDP|LVDS|DSI)"))][0].name // empty' <<< "$monitors")
+if [[ -n $internal && ! $internal =~ ^[A-Za-z0-9._-]+$ ]]; then
+  internal=""
+fi
+
+lid_closed=0
+if lid_is_closed; then
+  lid_closed=1
+fi
+
+externals=0
+if [[ -n $internal ]]; then
+  externals=$(jq --arg internal "$internal" '[.[] | select(.name != $internal and .disabled != true)] | length' <<< "$monitors")
+else
+  externals=$(jq '[.[] | select(.disabled != true)] | length' <<< "$monitors")
+fi
+
+# 2. Handle lid-closed state:
+#    - On battery (unless user explicitly ran `neko-lid awake on`): turn internal panel off & suspend.
+#    - On AC with external monitor(s): disable internal OLED in Hyprland so clamshell PC mode works cleanly.
+#    - On AC without external monitor: disable DPMS wake on mouse/keys, turn OLED DPMS off & zero backlight.
+if (( lid_closed )); then
+  if (( ! on_ac )) && ! manual_awake_active && [[ -z $forced_power ]]; then
+    if [[ -n $internal ]]; then
+      hyprctl dispatch "hl.dsp.dpms({ action = \"disable\", monitor = \"$internal\" })" >/dev/null 2>&1 || true
+    fi
+    # When docked on battery, logind's default HandleLidSwitchDocked=ignore would not suspend;
+    # and when AC is unplugged while the lid is already shut, logind will not re-fire the lid event.
+    # Trigger suspend explicitly here (neko-system-sleep-watch secures the lock first).
+    if (( externals > 0 )) || (( ! lid_event )); then
+      systemctl suspend >/dev/null 2>&1 || true
+    fi
+    exit 0
+  fi
+
+  if (( externals > 0 )); then
+    # Docked clamshell mode: completely disable internal OLED so it stays off indefinitely
+    hyprctl eval 'hl.config({ misc = { mouse_move_enables_dpms = true, key_press_enables_dpms = true } })' >/dev/null 2>&1 || true
+    if [[ -n $internal ]]; then
+      internal_disabled=$(jq -r --arg internal "$internal" '.[] | select(.name == $internal) | .disabled' <<< "$monitors")
+      if [[ $internal_disabled != "true" ]]; then
+        hyprctl eval "hl.monitor({ output = \"$internal\", disabled = true })" >/dev/null 2>&1 || true
+        sleep 0.1
+        active_ws=$(hyprctl activeworkspace -j 2>/dev/null | jq -r '.id // 0')
+        win_count=$(hyprctl clients -j 2>/dev/null | jq 'length' 2>/dev/null || echo 1)
+        if [[ $active_ws =~ ^[0-9]+$ ]] && (( active_ws > 10 || (active_ws != 1 && win_count == 0) )); then
+          hyprctl dispatch 'hl.dsp.focus({ workspace = "1" })' >/dev/null 2>&1 || true
+        fi
+      fi
+    fi
+  elif [[ -n $internal ]]; then
+    # Undocked with lid shut on AC: stay running, but prevent anything from waking the OLED panel.
+    # Save and zero backlight before DPMS disable so amdgpu_dm does not write to a torn-down stream.
+    hyprctl eval 'hl.config({ misc = { mouse_move_enables_dpms = false, key_press_enables_dpms = false } })' >/dev/null 2>&1 || true
+    save_and_zero_backlight
+    hyprctl dispatch "hl.dsp.dpms({ action = \"disable\", monitor = \"$internal\" })" >/dev/null 2>&1 || true
+  fi
+else
+  # Lid is open: restore DPMS wake settings and bring back internal OLED if it was disabled or blanked
+  hyprctl eval 'hl.config({ misc = { mouse_move_enables_dpms = true, key_press_enables_dpms = true } })' >/dev/null 2>&1 || true
+  if [[ -n $internal ]]; then
+    internal_disabled=$(jq -r --arg internal "$internal" '.[] | select(.name == $internal) | .disabled' <<< "$monitors")
+    target_internal_hz="60"
+    (( on_ac )) && target_internal_hz="120"
+
+    if [[ $internal_disabled == "true" ]]; then
+      hyprctl eval "hl.monitor({ output = \"$internal\", mode = \"2880x1800@${target_internal_hz}\", position = \"0x0\", scale = 1.5 })" >/dev/null 2>&1 || true
+      hyprctl dispatch "hl.dsp.dpms({ action = \"enable\", monitor = \"$internal\" })" >/dev/null 2>&1 || true
+    else
+      cur_w=$(jq -r --arg m "$internal" '.[] | select(.name == $m) | .width' <<< "$monitors")
+      cur_h=$(jq -r --arg m "$internal" '.[] | select(.name == $m) | .height' <<< "$monitors")
+      cur_hz=$(jq -r --arg m "$internal" '.[] | select(.name == $m) | .refreshRate' <<< "$monitors")
+      cur_x=$(jq -r --arg m "$internal" '.[] | select(.name == $m) | .x' <<< "$monitors")
+      cur_y=$(jq -r --arg m "$internal" '.[] | select(.name == $m) | .y' <<< "$monitors")
+      cur_scale=$(jq -r --arg m "$internal" '.[] | select(.name == $m) | .scale' <<< "$monitors")
+      cur_dpms=$(jq -r --arg m "$internal" '.[] | select(.name == $m) | .dpmsStatus' <<< "$monitors")
+
+      if awk -v cur="$cur_hz" -v target="$target_internal_hz" 'BEGIN { d = cur - target; if (d < 0) d = -d; exit(d > 1.0 ? 0 : 1) }'; then
+        hyprctl eval "hl.monitor({ output = \"$internal\", mode = \"${cur_w}x${cur_h}@${target_internal_hz}\", position = \"${cur_x}x${cur_y}\", scale = ${cur_scale} })" >/dev/null 2>&1 || true
+      fi
+      if [[ $cur_dpms == "false" ]] || (( lid_event )); then
+        hyprctl dispatch "hl.dsp.dpms({ action = \"enable\", monitor = \"$internal\" })" >/dev/null 2>&1 || true
+      fi
+    fi
+    if [[ -f $BL_SAVED_FLAG ]]; then
+      # Wait briefly for the internal panel stream to come back up before restoring backlight.
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if hyprctl monitors -j 2>/dev/null | jq -e --arg m "$internal" '.[] | select(.name == $m and .disabled == false and .dpmsStatus == true)' >/dev/null 2>&1; then
+          sleep 0.15
+          break
+        fi
+        sleep 0.15
+      done
+      restore_backlight_if_saved
+    fi
+  fi
+fi
+
+# 3. Sync external monitor refresh rates (highest mode on AC, 60Hz on battery)
+monitors=$(hyprctl monitors all -j 2>/dev/null) || exit 0
+
+while IFS=$'\t' read -r mon_name cur_w cur_h cur_hz cur_x cur_y cur_scale modes_csv; do
+  [[ -n $mon_name && $mon_name != "$internal" ]] || continue
+  [[ $mon_name =~ ^[A-Za-z0-9._-]+$ ]] || continue
+
+  # Pick best refresh rate at the monitor's preferred/native resolution (first entry in availableModes)
+  # or current resolution if availableModes is empty.
+  read -r target_res target_hz < <(awk -v cur_res="${cur_w}x${cur_h}" -v on_ac="$on_ac" -v modes="$modes_csv" '
+    BEGIN {
+      n = split(modes, arr, ",")
+      res = cur_res
+      if (n > 0) {
+        at = index(arr[1], "@")
+        if (at > 1) res = substr(arr[1], 1, at - 1)
+      }
+      best = 0
+      best60 = 0
+      best60_diff = 9999
+      for (i = 1; i <= n; i++) {
+        m = arr[i]
+        if (index(m, res "@") != 1) continue
+        hz_str = substr(m, length(res) + 2)
+        sub(/Hz$/, "", hz_str)
+        hz = hz_str + 0
+        if (hz <= 0) continue
+        if (hz > best) best = hz
+        diff = hz - 60.0
+        if (diff < 0) diff = -diff
+        if (diff < best60_diff) {
+          best60_diff = diff
+          best60 = hz
+        }
+      }
+      if (on_ac == 1) {
+        if (best > 0) printf "%s %.2f", res, best
+      } else {
+        if (best60 > 0) printf "%s %.2f", res, best60
+      }
+    }
+  ')
+
+  [[ -n ${target_res:-} && -n ${target_hz:-} ]] || continue
+
+  if [[ "${cur_w}x${cur_h}" != "$target_res" ]] || awk -v cur="$cur_hz" -v target="$target_hz" 'BEGIN { d = cur - target; if (d < 0) d = -d; exit(d > 1.0 ? 0 : 1) }'; then
+    hyprctl eval "hl.monitor({ output = \"$mon_name\", mode = \"${target_res}@${target_hz}\", position = \"${cur_x}x${cur_y}\", scale = ${cur_scale} })" >/dev/null 2>&1 || true
+  fi
+done < <(jq -r '.[] | select(.disabled != true) | [.name, (.width|tostring), (.height|tostring), (.refreshRate|tostring), (.x|tostring), (.y|tostring), (.scale|tostring), ((.availableModes // []) | join(","))] | @tsv' <<< "$monitors")

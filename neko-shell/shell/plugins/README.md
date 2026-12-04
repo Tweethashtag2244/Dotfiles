@@ -1,0 +1,105 @@
+# First-party plugins
+
+These plugins ship with Neko and are discovered by the shell at startup.
+They use the same `manifest.json` contract as third-party plugins; the
+only difference is that the shell flags them with `__isFirstParty: true`.
+First-party non-bar plugins are enabled unless listed in `disabledPlugins[]`;
+`neko.bar` is the default bar option and becomes inactive only while another
+`kind: "bar"` plugin is selected. Services and keep-loaded panels are mounted
+at startup; other panels, overlays, and menus are loaded on demand.
+
+User-installed plugins live alongside these conceptually but on disk under
+`~/.config/neko/plugins/<plugin-id>/` rather than in this directory.
+
+| Plugin        | id                        | kinds                   | entry point                           |
+|---------------|---------------------------|-------------------------|---------------------------------------|
+| Bar           | `neko.bar`             | `bar`                   | `bar/Bar.qml`                         |
+| Image picker  | `neko.image-picker`    | `overlay`               | `image-picker/ImagePicker.qml`        |
+| Notifications | `neko.notifications`   | `service`               | `notifications/Service.qml`           |
+| Audio         | `neko.audio`           | `bar-widget`            | `panels/audio/Panel.qml`              |
+| Bluetooth     | `neko.bluetooth`       | `bar-widget`            | `panels/bluetooth/Panel.qml`          |
+| Clock         | `neko.clock`           | `bar-widget`            | `panels/clock/BarWidget.qml`          |
+| Elsewhen      | `neko.elsewhen`        | `bar-widget`            | `panels/elsewhen/Panel.qml`           |
+| Monitor       | `neko.monitor`         | `bar-widget`            | `panels/monitor/Panel.qml`            |
+| Network       | `neko.network`         | `bar-widget`            | `panels/network/Panel.qml`            |
+| Power         | `neko.power`           | `bar-widget`            | `panels/power/Panel.qml`              |
+| Tailscale     | `neko.tailscale`       | `bar-widget`            | `panels/tailscale/Panel.qml`          |
+| Agents   | `neko.agents`     | `bar-widget`            | `agents/Panel.qml`               |
+| Weather       | `neko.weather`         | `bar-widget`            | `panels/weather/BarWidget.qml`        |
+| Media         | `neko.media`           | `service`, `bar-widget` | `services/media/Service.qml`, `services/media/BarWidget.qml` |
+| Battery       | `neko.battery`         | `service`               | `services/battery/Service.qml`        |
+| Idle          | `neko.idle`            | `service`               | `services/idle/Service.qml`           |
+| Night light   | `neko.nightlight`      | `service`               | `services/nightlight/Service.qml`     |
+| Lock screen   | `neko.lock`            | `service`               | `lock/Service.qml`                    |
+| OSD           | `neko.osd`             | `panel`                 | `osd/Osd.qml`                         |
+| Polkit agent  | `neko.polkit`          | `service`               | `polkit/PolkitAgent.qml`              |
+| Power menu    | `neko.power-menu`      | `overlay`               | `power-menu/PowerMenu.qml`            |
+| Keybindings   | `neko.keybindings`     | `overlay`               | `keybindings/Keybindings.qml`         |
+| Live activities | `neko.activities`    | `service`               | `services/activities/Service.qml`     |
+| Capture       | `neko.capture`         | `bar-widget`            | `panels/capture/Panel.qml`            |
+| Recorder      | `neko.recorder`        | `bar-widget`            | `panels/recorder/Panel.qml`           |
+| Bitwarden     | `neko.bitwarden`       | `bar-widget`            | `panels/bitwarden/Panel.qml`          |
+| Quick Share   | `neko.quickshare`      | `bar-widget`            | `panels/quickshare/Panel.qml`         |
+
+First-party bar-only widgets also carry manifests next to their QML files,
+e.g. `bar/widgets/Workspaces.manifest.json`. Rich popup widgets live in their
+own plugin directories, each with its own `manifest.json`.
+
+## Bar
+
+The built-in status bar and default full-bar option. Layout lives in the
+top-level `bar:` subtree of `~/.config/neko/shell.json` (with the shell
+providing [`config/neko/shell.json`](../../config/neko/shell.json) when
+the user has no file). See [`bar/README.md`](bar/README.md) for the widget catalogue
+and customization schema.
+
+## Image picker
+
+Fullscreen image-grid selector overlay. Used by `neko-menu-images`
+(wallpaper picker) and `neko-theme-switcher` (theme picker) and any
+other caller that wants to present a directory of images with previews.
+
+Two ways to drive it:
+
+- Shell-level summon: `neko-shell shell summon neko.image-picker '<jsonPayload>'`.
+  The payload can carry `imageDirs`, `imageRows`, `selectedImage`,
+  `selectionFile`, `doneFile`, `showLabels`, `filterable`. Best for
+  in-shell callers that already speak JSON.
+- Direct IPC target: `neko-shell image-selector open <imageDirs> <imageRowsB64> <selectedImage> <selectionFile> <doneFile> <showLabels> <filterable>`.
+  Positional args; `imageRowsB64` is base64-encoded so embedded newlines /
+  tabs survive the bash argv handoff. This is what `neko-menu-images`
+  uses. Colors come from the central shell theme singleton; there is no
+  per-call override surface.
+
+The selection round-trip remains file-based: callers create a
+`selection_file` and `done_file` (both `mktemp`), pass the paths, and
+poll `done_file` for existence. The plugin writes the chosen path into
+`selection_file` and touches `done_file` when it's done. `cancel` IPC
+clears it without writing a selection.
+
+The plugin has `keepLoaded: true` so the layer-shell window survives
+between summons within a single shell session.
+
+The carousel renders only the slices that fit on the screen plus one prefetch slice per side, capped at 33 cards. It preserves overlapping delegates during navigation, decodes images asynchronously at card size, and loads the selected preview before its neighbors. Lazy thumbnail preparation runs below normal CPU and I/O priority in one shared worker pool per image list: one worker on single/dual-core machines and at most two on larger machines. Opening and navigating the picker does not wait for that queue to finish.
+
+## Lock screen
+
+Session-lock surface using Quickshell's native `WlSessionLock` and two
+separate PAM services: `neko-lock-password` for password auth and,
+only when fingerprints are enrolled, `neko-lock-fingerprint` for
+fingerprint auth. It mirrors the previous lock screen field dimensions,
+colors, blurred wallpaper, placeholder, and Hyprland-driven corners.
+The plugin sets `keepLoaded: true` so a plugin hot-reload (for example
+an installed bar widget changing on disk) does not destroy the lock
+client while Hyprland still holds the session lock.
+
+## Polkit agent
+
+Theme-aware authentication dialog for privileged actions. It uses
+Quickshell's native `Quickshell.Services.Polkit.PolkitAgent` backend and
+runs inside the long-lived `neko-shell` process, replacing the old
+`polkit-gnome-authentication-agent-1` autostart.
+
+## Coming soon
+
+- `neko.theme-switcher` — folds theme switching into the shell.

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "neko.dev-gallery",
+  "name": "Dev gallery",
+  "version": "1.0.0",
+  "author": "Neko",
+  "description": "Visual reference for neko-shell common UI components. Summon with: neko-shell shell summon neko.dev-gallery '{}' (or run: neko dev ui-preview).",
+  "kinds": [
+    "panel"
+  ],
+  "entryPoints": {
+    "panel": "GalleryPanel.qml"
+  }
+}

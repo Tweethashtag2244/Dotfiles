@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "neko.timers",
+  "name": "Timers",
+  "version": "1.0.0",
+  "author": "Neko",
+  "description": "The timer closest to done beside the island, and what is ringing; its time when it leads, else a ring",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Timers.qml"
+  },
+  "barWidget": {
+    "displayName": "Timers",
+    "description": "The timer closest to done beside the island, and what is ringing; its time when it leads, else a ring",
+    "category": "Productivity",
+    "allowMultiple": false
+  }
+}

@@ -1,0 +1,5 @@
+# neko's machine settings, read by neko-session.
+NEKO_QUICKSHELL=/usr/bin/qs
+NEKO_THEME=neko
+NEKO_WALLPAPER=/home/evie/Pictures/wallpapers/wall2.png
+NEKO_THEME_APPS="kitty btop gtk vicinae"

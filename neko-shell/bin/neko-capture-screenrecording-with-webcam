@@ -1,0 +1,8 @@
+#!/bin/bash
+
+# neko:summary=Start a screen recording with the webcam in a corner
+# neko:examples=neko capture screenrecording-with-webcam
+
+# The camera is the preferred one (neko webcam preferred), the first found
+# otherwise
+exec neko-capture-screenrecording --with-desktop-audio --with-microphone-audio --with-webcam

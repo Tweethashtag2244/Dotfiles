@@ -1,0 +1,30 @@
+#!/bin/bash
+
+# neko:summary=Print monitor panel state for the shell
+# neko:group=monitor
+
+monitors_json=$(hyprctl monitors all -j)
+focused_monitor=$(printf '%s\n' "$monitors_json" | jq -r '[.[] | select(.focused == true)][0].name // ""')
+
+# Brightness as level/max: the focused display's tick on the brightness curve
+# (out of 64), the laptop panel's backlight or another display's over DDC/CI
+tick=$(neko-brightness-step get 2>/dev/null)
+if [[ $tick =~ ^[0-9]+$ ]]; then
+  echo "$tick/64"
+else
+  echo unavailable
+fi
+
+printf '%s\n' "$monitors_json" | jq -r '
+  def internal: test("^(eDP|LVDS|DSI)-");
+  ([.[] | select(.name | internal)][0].name // ""),
+  ([.[] | select((.name | internal) | not)][0].name // ""),
+  ([.[] | select((.name | internal) and .disabled != true)][0].name // ""),
+  ([.[] | select(.mirrorOf != "none") | if (.name | internal) then .mirrorOf else .name end][0] // "")
+'
+
+printf '%s\n' "$focused_monitor"
+neko-hyprland-monitor-scaling 2>/dev/null || echo
+
+printf '%s\n' "$monitors_json" | jq -c \
+  '[.[] | {name, enabled:(.disabled != true), focused:(.focused == true), width, height}]'

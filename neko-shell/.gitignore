@@ -1,0 +1,10 @@
+# QML compiler and language server caches
+*.qmlc
+*.jsc
+.qmlls.ini
+
+# neko-core build output
+/core/target/
+
+# The port roadmap: a local copy that names upstream projects
+docs/ROADMAP.md

@@ -1,0 +1,349 @@
+#!/bin/bash
+
+# neko:summary=Print CPU, memory, and active GPU stats for the shell
+# neko:group=system
+# neko:args=[--bar-widget|--cpu-temperature-file|--gpu-busy-file|--dgpu-status-file|--details|--gpu|--dgpu]
+
+bar_widget_stats() {
+  awk '
+    NR == 1 {
+      idle = $5
+      total = 0
+      for (i = 2; i <= NF; i++) total += $i
+      printf "cpu\t%s\t%s\n", idle, total
+    }
+  ' /proc/stat
+
+  awk '
+    /^MemTotal:/ { total = $2 }
+    /^MemAvailable:/ { avail = $2 }
+    END {
+      if (total > 0) printf "memory\t%.2f\n", ((total - avail) / total) * 100
+    }
+  ' /proc/meminfo
+
+  awk '{ print "load\t" $1 }' /proc/loadavg
+}
+
+# The file with the CPU's temperature in millidegrees: AMD k10temp or zenpower
+# first, then Intel coretemp, else the package thermal zone, else the first
+# zone. hwmon numbers change between boots, so look it up.
+cpu_temperature_file() {
+  local hwmon zone
+  for hwmon in /sys/class/hwmon/hwmon*; do
+    if [[ $(< "$hwmon/name") =~ ^(k10temp|zenpower)$ && -r $hwmon/temp1_input ]]; then
+      echo "$hwmon/temp1_input"
+      return
+    fi
+  done
+  for hwmon in /sys/class/hwmon/hwmon*; do
+    if [[ $(< "$hwmon/name") == "coretemp" && -r $hwmon/temp1_input ]]; then
+      echo "$hwmon/temp1_input"
+      return
+    fi
+  done
+  for zone in /sys/class/thermal/thermal_zone*; do
+    if [[ $(< "$zone/type") == "x86_pkg_temp" ]]; then
+      echo "$zone/temp"
+      return
+    fi
+  done
+  [[ -r /sys/class/thermal/thermal_zone0/temp ]] && echo /sys/class/thermal/thermal_zone0/temp
+}
+
+# Direct sysfs path for AMD iGPU busy percentage so the bar can read it via
+# FileView without spawning a subprocess every two seconds (and without waking
+# an RTD3-suspended NVIDIA dGPU).
+gpu_busy_file() {
+  local card
+  for card in /sys/class/drm/card[0-9]; do
+    if [[ -r $card/device/gpu_busy_percent ]]; then
+      echo "$card/device/gpu_busy_percent"
+      return
+    fi
+  done
+}
+
+# PCI sysfs directory for an NVIDIA discrete GPU (vendor 0x10de, display class 0x03*).
+find_nvidia_pci() {
+  local pci
+  for pci in /sys/bus/pci/devices/*; do
+    [[ -r $pci/vendor && $(< "$pci/vendor") == "0x10de" ]] || continue
+    [[ -r $pci/class && $(< "$pci/class") == 0x03* ]] || continue
+    echo "$pci"
+    return
+  done
+}
+
+# Direct sysfs path for NVIDIA PCI runtime_status ("active" vs "suspended") so
+# the bar watches wake/sleep transitions via zero-fork FileView without waking D3cold.
+dgpu_status_file() {
+  local pci
+  pci=$(find_nvidia_pci)
+  [[ -n $pci && -r $pci/power/runtime_status ]] && echo "$pci/power/runtime_status"
+}
+
+# Zero-wake check: returns 0 if any non-nvidia-smi process currently holds an
+# open FD to /dev/nvidia* or this NVIDIA PCI device's /dev/dri/* nodes.
+nvidia_has_open_client() {
+  local pci=$1
+  local drm_nodes=() node fd target pid comm
+  for node in "$pci"/drm/card[0-9]* "$pci"/drm/renderD[0-9]*; do
+    [[ -e $node ]] || continue
+    drm_nodes+=("/dev/dri/${node##*/}")
+  done
+
+  for fd in /proc/[0-9]*/fd/*; do
+    target=$(readlink "$fd" 2> /dev/null) || continue
+    if [[ $target == /dev/nvidia* ]]; then
+      pid=${fd#/proc/}
+      pid=${pid%%/*}
+      comm=$(cat "/proc/$pid/comm" 2> /dev/null || true)
+      [[ $comm == "nvidia-smi" ]] && continue
+      return 0
+    fi
+    for node in "${drm_nodes[@]}"; do
+      if [[ $target == "$node" ]]; then
+        pid=${fd#/proc/}
+        pid=${pid%%/*}
+        comm=$(cat "/proc/$pid/comm" 2> /dev/null || true)
+        [[ $comm == "nvidia-smi" ]] && continue
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+# Everything the system monitor panel shows, as one JSON object. CPU, disk
+# and network figures are counters (the panel takes the difference between
+# two reads); the busiest processes come from a second top sample, so their
+# use is the current one rather than since they started (kernel threads, with
+# no memory of their own, left out).
+details() {
+  local cpus freqs temps memory disks network power gpu gpus procs
+  cpus=$(awk '/^cpu/ { idle = $5 + $6; total = 0; for (i = 2; i <= NF; i++) total += $i; printf "%s[%d,%d]", (n++ ? "," : "["), idle, total } END { print "]" }' /proc/stat)
+  local i
+  freqs=$(for (( i = 0; i < $(nproc --all); i++ )); do
+    cat "/sys/devices/system/cpu/cpu$i/cpufreq/scaling_cur_freq" 2> /dev/null || echo 0
+  done | jq -sc 'map(. / 1000 | round)')
+
+  local hwmon input name label
+  temps=$(
+    for hwmon in /sys/class/hwmon/hwmon*; do
+      name=$(< "$hwmon/name")
+      for input in "$hwmon"/temp*_input; do
+        [[ -r $input ]] || continue
+        label=""
+        [[ -r ${input%_input}_label ]] && label=$(< "${input%_input}_label")
+        printf '%s\t%s\t%s\n' "$name" "$label" "$(< "$input")"
+      done
+    done | jq -Rsc 'split("\n") | map(select(. != "") | split("\t") | { sensor: .[0], label: .[1], value: (.[2] | tonumber / 1000) })'
+  )
+
+  memory=$(awk '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SReclaimable|Shmem|SwapTotal|SwapFree):/ { gsub(":", "", $1); printf "%s\"%s\":%d", (n++ ? "," : "{"), $1, $2 } END { print "}" }' /proc/meminfo)
+
+  # One line per filesystem: btrfs subvolumes share their partition's figures
+  disks=$(df -B1 --output=source,target,size,used -x tmpfs -x devtmpfs -x efivarfs -x overlay -x squashfs 2> /dev/null |
+    awk 'NR > 1 && !seen[$1]++ { printf "%s\t%s\t%s\n", $2, $3, $4 }' |
+    jq -Rsc 'split("\n") | map(select(. != "") | split("\t") | { mount: .[0], size: (.[1] | tonumber), used: (.[2] | tonumber) })')
+
+  network=$(awk -F'[: ]+' 'NR > 2 && $2 != "lo" { rx += $3; tx += $11 } END { printf "{\"rx\":%d,\"tx\":%d}", rx, tx }' /proc/net/dev)
+
+  power=null
+  [[ -r /sys/class/power_supply/BAT0/power_now ]] && power=$(awk '{ printf "%.2f", $1 / 1000000 }' /sys/class/power_supply/BAT0/power_now)
+  gpus=$(gpus_stats)
+  gpu=$(jq -c '.[0] // null' <<<"$gpus")
+
+  procs=$(top -bn2 -d 0.4 -o %CPU -w 512 2> /dev/null |
+    awk '/^ *PID/ { frame++; next } frame == 2 && n < 6 && $12 != "top" && $5 != 0 { cmd = $12; for (i = 13; i <= NF; i++) cmd = cmd " " $i; printf "%s\t%s\t%s\t%s\n", $1, $9, $10, cmd; n++ }' |
+    jq -Rsc 'split("\n") | map(select(. != "") | split("\t") | { pid: (.[0] | tonumber), cpu: (.[1] | tonumber), memory: (.[2] | tonumber), name: .[3] })')
+
+  jq -nc --argjson cpus "$cpus" --argjson freqs "${freqs:-[]}" --argjson temps "${temps:-[]}" --argjson memory "$memory" \
+    --argjson disks "${disks:-[]}" --argjson network "$network" --argjson power "$power" --argjson gpu "$gpu" --argjson gpus "$gpus" --argjson procs "${procs:-[]}" \
+    --arg load "$(< /proc/loadavg)" --arg uptime "$(< /proc/uptime)" '
+    { cpus: $cpus, freqs: $freqs, temps: $temps, memory: $memory, disks: $disks, network: $network,
+      power: $power, gpu: $gpu, gpus: $gpus, procs: $procs,
+      load: ($load | split(" ")[0:3] | map(tonumber)),
+      uptime: ($uptime | split(" ")[0] | tonumber | floor),
+      time: (now * 1000 | floor) }'
+}
+
+amd_gpu_stats() {
+  local card device hwmon name
+  for card in /sys/class/drm/card[0-9]; do
+    device=$card/device
+    if [[ -r $device/gpu_busy_percent ]]; then
+      hwmon=$(ls -d "$device"/hwmon/hwmon* 2> /dev/null | head -n1)
+      name=$(cat "$device/product_name" 2> /dev/null || true)
+      if [[ -z $name ]]; then
+        name=$(sed -n 's/^model name.*with \(Radeon [^[:space:]]*\).*/AMD \1/p' /proc/cpuinfo | head -n1)
+      fi
+      [[ -n $name ]] || name="AMD graphics"
+      jq -nc \
+        --arg name "$name" \
+        --arg use "$(< "$device/gpu_busy_percent")" \
+        --arg temp "$(cat "$hwmon/temp1_input" 2> /dev/null)" \
+        --arg used "$(cat "$device/mem_info_vram_used" 2> /dev/null)" \
+        --arg total "$(cat "$device/mem_info_vram_total" 2> /dev/null)" \
+        --arg power "$(cat "$hwmon/power1_average" 2> /dev/null || cat "$hwmon/power1_input" 2> /dev/null)" \
+        --arg mhz "$(sed -n 's/^[0-9]*: \([0-9]*\)Mhz \*$/\1/p' "$device/pp_dpm_sclk" 2> /dev/null)" \
+        --arg max "$(tail -n1 "$device/pp_dpm_sclk" 2> /dev/null | sed -n 's/^[0-9]*: \([0-9]*\)Mhz.*/\1/p')" '
+        def num($v): ($v | tonumber? // null);
+        { name: $name, kind: "igpu", use: num($use), temp: (num($temp) | if . then . / 1000 | round else null end),
+          vramUsed: (num($used) | if . then . / 1048576 | round else null end),
+          vramTotal: (num($total) | if . then . / 1048576 | round else null end),
+          power: (num($power) | if . then . / 1000000 * 10 | round / 10 else null end),
+          mhz: num($mhz), max: num($max) }'
+      return
+    fi
+  done
+  echo null
+}
+
+# Active NVIDIA dGPU stats only when genuinely awake and in use.
+# Strictly guards against waking D3cold or resetting NVIDIA RTD3 autosuspend:
+# 1. Never runs nvidia-smi unless PCI runtime_status == "active" AND Video Memory is Active.
+# 2. If no user process holds /dev/nvidia* or its DRM node open, waits an 8s
+#    uninterrupted cooldown so RTD3 can drop cleanly to D3cold before probing
+#    for root-owned GPU workloads.
+dgpu_stats() {
+  local pci status power_file state_dir idle_stamp now last_idle line
+  command -v nvidia-smi > /dev/null || { echo null; return; }
+  pci=$(find_nvidia_pci)
+  [[ -n $pci ]] || { echo null; return; }
+
+  state_dir="${XDG_RUNTIME_DIR:-/tmp}/neko"
+  idle_stamp="$state_dir/dgpu-idle-cooldown"
+
+  status=$(cat "$pci/power/runtime_status" 2> /dev/null || true)
+  if [[ $status != "active" ]]; then
+    rm -f "$idle_stamp" 2> /dev/null || true
+    echo null
+    return
+  fi
+
+  power_file="/proc/driver/nvidia/gpus/${pci##*/}/power"
+  if [[ -r $power_file ]] && grep -qE '^Video Memory:[[:space:]]*Off' "$power_file" 2> /dev/null; then
+    rm -f "$idle_stamp" 2> /dev/null || true
+    echo null
+    return
+  fi
+
+  if nvidia_has_open_client "$pci"; then
+    rm -f "$idle_stamp" 2> /dev/null || true
+  else
+    # No readable user process holds the GPU; give RTD3 an uninterrupted 8s
+    # window to enter D3cold so polling never keeps an exiting workload awake.
+    mkdir -p "$state_dir" 2> /dev/null || true
+    now=$(date +%s)
+    if [[ -r $idle_stamp ]]; then
+      last_idle=$(< "$idle_stamp")
+      if (( now - last_idle < 8 )); then
+        echo null
+        return
+      fi
+      # Allow at most one check every 10s for potential root-owned workloads
+      echo "$now" > "$idle_stamp"
+    else
+      echo "$now" > "$idle_stamp"
+      echo null
+      return
+    fi
+  fi
+
+  if line=$(nvidia-smi --query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total,power.draw,clocks.gr,clocks.max.gr --format=csv,noheader,nounits 2> /dev/null | head -n1) && [[ -n $line ]]; then
+    jq -Rnc --arg line "$line" '
+      ($line | split(", ") | map(gsub("^ +| +$"; ""))) as $f
+      | def num($v): ($v | tonumber? // null);
+      { name: $f[0], kind: "dgpu",
+        use: (num($f[1]) | if . then round else null end),
+        temp: (num($f[2]) | if . then round else null end),
+        vramUsed: (num($f[3]) | if . then round else null end),
+        vramTotal: (num($f[4]) | if . then round else null end),
+        power: (num($f[5]) | if . then . * 10 | round / 10 else null end),
+        mhz: (num($f[6]) | if . then round else null end),
+        max: (num($f[7]) | if . then round else null end) }'
+    return
+  fi
+  echo null
+}
+
+# All currently active GPUs as a JSON array: active NVIDIA dGPU first (only when
+# awake and in use), followed by the AMD iGPU. When the dGPU is sleeping/D3cold,
+# returns only the iGPU without touching NVIDIA.
+gpus_stats() {
+  local igpu dgpu
+  igpu=$(amd_gpu_stats)
+  dgpu=$(dgpu_stats)
+  jq -nc --argjson igpu "${igpu:-null}" --argjson dgpu "${dgpu:-null}" '
+    [($dgpu | select(. != null)), ($igpu | select(. != null))]'
+}
+
+gpu_stats() {
+  local igpu dgpu
+  igpu=$(amd_gpu_stats)
+  if [[ $igpu != "null" && -n $igpu ]]; then
+    echo "$igpu"
+    return
+  fi
+  dgpu=$(dgpu_stats)
+  echo "${dgpu:-null}"
+}
+
+case "${1:-}" in
+  "")
+    ;;
+  --gpu)
+    gpu_stats
+    exit
+    ;;
+  --dgpu)
+    dgpu_stats
+    exit
+    ;;
+  --bar-widget)
+    bar_widget_stats
+    exit
+    ;;
+  --cpu-temperature-file)
+    cpu_temperature_file
+    exit
+    ;;
+  --gpu-busy-file)
+    gpu_busy_file
+    exit
+    ;;
+  --dgpu-status-file)
+    dgpu_status_file
+    exit
+    ;;
+  --details)
+    details
+    exit
+    ;;
+  *)
+    echo "Usage: neko-system-stats [--bar-widget|--cpu-temperature-file|--gpu-busy-file|--dgpu-status-file|--details|--gpu|--dgpu]" >&2
+    exit 1
+    ;;
+esac
+
+cpu=$(top -bn1 | awk '/^%?Cpu/ {
+  gsub(/,/, "")
+  for (i = 1; i <= NF; i++) {
+    if ($(i + 1) == "id") {
+      printf "%.0f%%", 100 - $i
+      exit
+    }
+  }
+}')
+
+awk -v cpu="$cpu" '
+  /^MemTotal:/ { total = $2 }
+  /^MemAvailable:/ { avail = $2 }
+  END {
+    used = total - avail
+    printf "cpu\t%s\n", cpu
+    printf "memory\t%.1fGB / %.0fGB\n", used / 1024 / 1024, total / 1024 / 1024
+  }
+' /proc/meminfo

@@ -1,0 +1,93 @@
+#!/bin/bash
+
+# neko:summary=Run the Neko screensaver (uses ttfx when installed, else OLED-safe drifting clock)
+
+screensaver_in_focus() {
+  hyprctl activewindow -j | jq -e '.class == "org.neko.screensaver"' >/dev/null 2>&1
+}
+
+exit_screensaver() {
+  printf '\033[?25h\033[0m\033[2J\033[H'
+  hyprctl eval 'hl.config({ cursor = { invisible = false } })' &>/dev/null || hyprctl keyword cursor:invisible false &>/dev/null || true
+  pkill -x ttfx 2>/dev/null
+  pkill -f '[o]rg.neko.screensaver' 2>/dev/null
+  exit 0
+}
+
+# Exit the screensaver on signals and input from keyboard and mouse
+trap exit_screensaver SIGINT SIGTERM SIGHUP SIGQUIT
+
+printf '\033]11;rgb:00/00/00\007\033[?25l\033[2J\033[H'  # Pure black OLED background, hide cursor
+
+hyprctl eval 'hl.config({ cursor = { invisible = true } })' &>/dev/null || hyprctl keyword cursor:invisible true &>/dev/null
+
+tty=$(tty 2>/dev/null)
+
+# Wait for compositor resize from default 80x24 before measuring canvas
+wait_for_terminal_resize() {
+  local deadline=$((SECONDS + 2))
+  while ((SECONDS < deadline)) && [[ $(stty size 2>/dev/null) == "24 80" ]]; do
+    sleep 0.02
+  done
+}
+
+wait_for_terminal_resize
+
+BRANDING_FILE="$HOME/.config/neko/branding/screensaver.txt"
+
+if command -v ttfx >/dev/null 2>&1 && [[ -f $BRANDING_FILE ]]; then
+  while true; do
+    ttfx -i "$BRANDING_FILE" \
+      --frame-rate 120 --canvas-width 0 --canvas-height 0 --reuse-canvas --anchor-canvas c --anchor-text c \
+      --random-effect --no-eol --no-restore-cursor &
+
+    while pgrep -t "${tty#/dev/}" -x ttfx >/dev/null; do
+      if read -n1 -t 1 || ! screensaver_in_focus; then
+        exit_screensaver
+      fi
+    done
+  done
+fi
+
+# Pure-black OLED-safe fallback: gently drifts a dim cyan cat + clock across the
+# screen so no static pixels sit lit before the lock screen engages.
+c_accent=$'\033[38;2;84;214;243m'
+c_dim=$'\033[38;2;138;145;166m'
+c_reset=$'\033[0m'
+blink=0
+tick=0
+row=5
+col=10
+
+draw_frame() {
+  local rows cols max_r max_c eyes now_t now_d
+  read -r rows cols < <(stty size 2>/dev/null || echo "30 100")
+  max_r=$(( rows > 10 ? rows - 8 : 2 ))
+  max_c=$(( cols > 26 ? cols - 22 : 2 ))
+
+  if (( tick % 5 == 0 )); then
+    row=$(( (RANDOM % max_r) + 2 ))
+    col=$(( (RANDOM % max_c) + 2 ))
+  fi
+
+  eyes="o.o"
+  (( blink )) && eyes="-.-"
+  now_t=$(date '+%H:%M')
+  now_d=$(date '+%a, %d %b')
+
+  printf '\033[2J'
+  printf '\033[%d;%dH%s   /\\___/\\   %s' "$row" "$col" "$c_accent" "$c_reset"
+  printf '\033[%d;%dH%s  (  %s  )  %s' "$((row + 1))" "$col" "$c_accent" "$eyes" "$c_reset"
+  printf '\033[%d;%dH%s   >  ^  <   %s' "$((row + 2))" "$col" "$c_accent" "$c_reset"
+  printf '\033[%d;%dH%s    %s    %s' "$((row + 4))" "$col" "$c_accent" "$now_t" "$c_reset"
+  printf '\033[%d;%dH%s  %s  %s' "$((row + 5))" "$col" "$c_dim" "$now_d" "$c_reset"
+}
+
+while true; do
+  draw_frame
+  tick=$((tick + 1))
+  blink=$(( tick % 7 == 0 ? 1 : 0 ))
+  if read -r -s -n1 -t 1 || { (( tick > 2 )) && ! screensaver_in_focus; }; then
+    exit_screensaver
+  fi
+done

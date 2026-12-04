@@ -1,0 +1,242 @@
+#!/bin/bash
+
+# neko:summary=Bring the apps listed in NEKO_THEME_APPS in line with the current theme
+# neko:args=[app...] | --remove <app>
+
+# Each app is pointed once at a file the theme renders under
+# ~/.local/state/neko/current/theme (an include line, a symlink, a
+# setting), then told to reload. Supported: kitty btop tmux gtk vicinae.
+# Nothing happens to an app unless it is listed.
+
+theme=$HOME/.local/state/neko/current/theme
+
+remove=false
+if [[ $1 == "--remove" ]]; then
+  remove=true
+  shift
+fi
+
+if (( $# > 0 )); then
+  apps=("$@")
+else
+  read -ra apps <<< "${NEKO_THEME_APPS:-}"
+fi
+
+# Append a line to a config file unless it is already there, creating the file if needed
+ensure_line() {
+  local file=$1 line=$2 comment=$3
+  mkdir -p "$(dirname "$file")"
+  if ! grep -qxF "$line" "$file" 2> /dev/null; then
+    if [[ $file == *.css ]]; then
+      printf '\n/* %s */\n%s\n' "$comment" "$line" >> "$file"
+    else
+      printf '\n# %s\n%s\n' "$comment" "$line" >> "$file"
+    fi
+  fi
+}
+
+# Take out what ensure_line added: the line, its comment and the blank line before them
+remove_line() {
+  local file=$1 line=$2
+  [[ -f $file ]] || return 0
+  awk -v target="$line" '
+    { lines[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        if (lines[i] != target) continue
+        drop[i] = 1
+        if (i > 1 && lines[i - 1] ~ /^# neko-shell/) {
+          drop[i - 1] = 1
+          if (i > 2 && lines[i - 2] == "") drop[i - 2] = 1
+        }
+      }
+      for (i = 1; i <= NR; i++) if (!drop[i]) print lines[i]
+    }
+  ' "$file" > "$file.neko-tmp" && mv "$file.neko-tmp" "$file"
+}
+
+theme_kitty() {
+  ensure_line "$HOME/.config/kitty/kitty.conf" "include $theme/kitty.conf" "neko-shell theme colors"
+  pkill -USR1 -x kitty
+}
+
+theme_btop() {
+  local config=$HOME/.config/btop/btop.conf
+  mkdir -p "$HOME/.config/btop/themes"
+  ln -sfn "$theme/btop.theme" "$HOME/.config/btop/themes/neko.theme"
+  if [[ -f $config ]]; then
+    sed -i 's/^color_theme = .*/color_theme = "neko"/' "$config"
+  fi
+  pkill -USR2 -x btop
+}
+
+theme_tmux() {
+  ensure_line "$HOME/.config/tmux/tmux.conf" "source-file -q $theme/tmux.conf" "neko-shell theme colors"
+  if tmux list-sessions &> /dev/null; then
+    tmux source-file "$theme/tmux.conf"
+  fi
+}
+
+# GNOME's named accent closest to the theme accent's hue (slate when it is nearly gray)
+gnome_accent() {
+  local hex=${1#\#}
+  awk -v r=$((16#${hex:0:2})) -v g=$((16#${hex:2:2})) -v b=$((16#${hex:4:2})) 'BEGIN {
+    r /= 255; g /= 255; b /= 255
+    max = r; if (g > max) max = g; if (b > max) max = b
+    min = r; if (g < min) min = g; if (b < min) min = b
+    delta = max - min
+    if (delta < 0.12) { print "slate"; exit }
+    if (max == r) hue = 60 * (((g - b) / delta) % 6)
+    else if (max == g) hue = 60 * ((b - r) / delta + 2)
+    else hue = 60 * ((r - g) / delta + 4)
+    if (hue < 0) hue += 360
+    if (hue < 15 || hue >= 345) print "red"
+    else if (hue < 45) print "orange"
+    else if (hue < 70) print "yellow"
+    else if (hue < 160) print "green"
+    else if (hue < 195) print "teal"
+    else if (hue < 250) print "blue"
+    else if (hue < 290) print "purple"
+    else print "pink"
+  }'
+}
+
+# Set or update a key=value under [Settings] in a GTK settings.ini file
+set_gtk_ini_key() {
+  local file=$1 key=$2 value=$3
+  mkdir -p "$(dirname "$file")"
+  if [[ ! -f $file ]]; then
+    printf '[Settings]\n%s=%s\n' "$key" "$value" > "$file"
+    return
+  fi
+  awk -v k="$key" -v v="$value" '
+    BEGIN { in_settings = 0; done = 0 }
+    /^\[Settings\][[:space:]]*$/ { in_settings = 1; print; next }
+    /^\[/ {
+      if (in_settings && !done) { print k "=" v; done = 1 }
+      in_settings = 0
+      print
+      next
+    }
+    in_settings && $0 ~ "^" k "=" {
+      if (!done) { print k "=" v; done = 1 }
+      next
+    }
+    { print }
+    END {
+      if (!done) {
+        if (!in_settings) print "[Settings]"
+        print k "=" v
+      }
+    }
+  ' "$file" > "$file.neko-tmp" && mv "$file.neko-tmp" "$file"
+}
+
+# Dark or light mode, the accent, and every named GTK color. With adw-gtk3
+# installed (system or user ~/.local/share/themes) it becomes the GTK theme,
+# since it paints only with named colors and so follows the palette completely;
+# otherwise fall back to Adwaita-dark / Adwaita so GTK 3 apps still honor dark mode.
+theme_gtk() {
+  local mode accent import gtk4_css gtk_theme prefer_dark
+  mode=$(neko-theme-color --file "$theme/colors.toml" mode)
+  accent=$(neko-theme-color --file "$theme/colors.toml" accent)
+
+  if [[ $mode == "light" ]]; then
+    gsettings set org.gnome.desktop.interface color-scheme prefer-light
+    prefer_dark=0
+  else
+    gsettings set org.gnome.desktop.interface color-scheme prefer-dark
+    prefer_dark=1
+  fi
+  gsettings set org.gnome.desktop.interface accent-color "$(gnome_accent "$accent")" 2> /dev/null
+
+  if [[ -d /usr/share/themes/adw-gtk3 || -d $HOME/.local/share/themes/adw-gtk3 ]]; then
+    # Remember the theme being replaced, so taking GTK off neko can restore it
+    local previous
+    previous=$(gsettings get org.gnome.desktop.interface gtk-theme | tr -d "'")
+    if [[ $previous != adw-gtk3* && ! -f $HOME/.local/state/neko/gtk-theme.before-neko ]]; then
+      echo "$previous" > "$HOME/.local/state/neko/gtk-theme.before-neko"
+    fi
+
+    if [[ $mode == "light" ]]; then
+      gtk_theme="adw-gtk3"
+    else
+      gtk_theme="adw-gtk3-dark"
+    fi
+  else
+    if [[ $mode == "light" ]]; then
+      gtk_theme="Adwaita"
+    else
+      gtk_theme="Adwaita-dark"
+    fi
+  fi
+
+  gsettings set org.gnome.desktop.interface gtk-theme "$gtk_theme"
+  set_gtk_ini_key "$HOME/.config/gtk-3.0/settings.ini" "gtk-theme-name" "$gtk_theme"
+  set_gtk_ini_key "$HOME/.config/gtk-3.0/settings.ini" "gtk-application-prefer-dark-theme" "$prefer_dark"
+  set_gtk_ini_key "$HOME/.config/gtk-4.0/settings.ini" "gtk-application-prefer-dark-theme" "$prefer_dark"
+
+  import="@import url(\"file://$theme/gtk.css\");"
+  ensure_line "$HOME/.config/gtk-3.0/gtk.css" "$import" "neko-shell colors"
+
+  # GTK 4 reads one gtk.css; a theme tool may have linked it to a theme's own
+  # file. Keep that link beside it so switching back is a rename.
+  gtk4_css=$HOME/.config/gtk-4.0/gtk.css
+  if [[ -L $gtk4_css && ! -e $gtk4_css.before-neko ]]; then
+    mv "$gtk4_css" "$gtk4_css.before-neko"
+  fi
+  ensure_line "$gtk4_css" "$import" "neko-shell colors"
+}
+
+# Vicinae's colors: neko-vicinae copies the rendered theme into its folder
+theme_vicinae() {
+  neko-vicinae theme on
+}
+
+unhook_kitty() {
+  remove_line "$HOME/.config/kitty/kitty.conf" "include $theme/kitty.conf"
+  pkill -USR1 -x kitty
+}
+
+unhook_btop() {
+  rm -f "$HOME/.config/btop/themes/neko.theme"
+  sed -i 's/^color_theme = "neko"$/color_theme = "Default"/' "$HOME/.config/btop/btop.conf" 2> /dev/null
+  pkill -USR2 -x btop
+}
+
+unhook_tmux() {
+  remove_line "$HOME/.config/tmux/tmux.conf" "source-file -q $theme/tmux.conf"
+}
+
+unhook_gtk() {
+  local import="@import url(\"file://$theme/gtk.css\");"
+  local gtk4_css=$HOME/.config/gtk-4.0/gtk.css
+  local previous=$HOME/.local/state/neko/gtk-theme.before-neko
+
+  remove_line "$HOME/.config/gtk-3.0/gtk.css" "$import"
+  remove_line "$gtk4_css" "$import"
+  if [[ -L $gtk4_css.before-neko && ! -s $gtk4_css ]]; then
+    mv -f "$gtk4_css.before-neko" "$gtk4_css"
+  fi
+  if [[ -f $previous ]]; then
+    gsettings set org.gnome.desktop.interface gtk-theme "$(cat "$previous")"
+    rm -f "$previous"
+  fi
+}
+
+unhook_vicinae() {
+  neko-vicinae theme off
+}
+
+for app in "${apps[@]}"; do
+  case $app in
+    kitty | btop | tmux | gtk | vicinae)
+      if [[ $remove == true ]]; then
+        "unhook_$app"
+      else
+        "theme_$app"
+      fi
+      ;;
+    *) echo "neko-theme-apps: don't know how to theme $app" >&2 ;;
+  esac
+done

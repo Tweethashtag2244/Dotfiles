@@ -1,0 +1,370 @@
+#!/bin/bash
+
+# neko:summary=Open the settings window, or read and change neko's settings
+# neko:args=[tab] | <get|is|set|toggle> <key> [value] | json
+# neko:examples=neko settings | neko settings widgets | neko settings set colors material | neko settings toggle bar.capsules | neko settings is app.btop on
+
+# Keys:
+#   colors        material (from the wallpaper) | neko (the fixed palette)
+#   bar.style     docked | floating | attached  (docked along the edge; floating
+#                 off it, every group a pill; or every group hanging from the
+#                 top edge, flat-topped)
+#   bar.float     on | off  (floating or attached, rather than docked)
+#   bar.capsules  on | off  (pill behind each bar widget)
+#   bar.glass     on | off  (the bar and its groups as tinted glass over a blur)
+#   app.<name>    on | off  (kitty, btop, tmux or gtk follows the theme)
+#   idle.screensaver, idle.lock
+#                 seconds of idle before the screensaver and the lock, 0 for
+#                 never (shell.json's idle section)
+#   sleep         on | off  (whether the machine may suspend: off keeps it up)
+#   lid.awake     on | off  (keep working with the laptop's lid closed)
+#
+# Bar settings are overrides in ~/.config/neko/shell.toml, which the shell
+# watches live; turning a setting back to the theme's choice removes the override.
+# The bar's style also lives in shell.json's bar section (floating or attached).
+
+env_file=$HOME/.config/neko/env
+overrides=$HOME/.config/neko/shell.toml
+layout=$HOME/.config/neko/shell.json
+state=$HOME/.local/state/neko/current
+
+if [[ -f $env_file ]]; then
+  set -a
+  source "$env_file"
+  set +a
+fi
+
+# A key = value line in a [section] of the overrides file
+toml_get() {
+  local section=$1 key=$2
+  [[ -f $overrides ]] || return 0
+  awk -v section="[$section]" -v key="$key" '
+    /^\[/ { in_section = ($0 == section); next }
+    in_section && $1 == key { sub(/^[^=]*=[[:space:]]*/, ""); print; exit }
+  ' "$overrides"
+}
+
+toml_set() {
+  local section=$1 key=$2 value=$3
+  mkdir -p "$(dirname "$overrides")"
+  touch "$overrides"
+  awk -v section="[$section]" -v key="$key" -v value="$value" '
+    /^\[/ {
+      if (in_section && !done) { print key " = " value; done = 1 }
+      in_section = ($0 == section)
+      if (in_section) seen = 1
+    }
+    in_section && $1 == key { if (!done) print key " = " value; done = 1; next }
+    { print }
+    END {
+      if (!seen) print "\n" section
+      if (!done) print key " = " value
+    }
+  ' "$overrides" > "$overrides.tmp" && mv "$overrides.tmp" "$overrides"
+}
+
+toml_unset() {
+  local section=$1 key=$2
+  [[ -f $overrides ]] || return 0
+  awk -v section="[$section]" -v key="$key" '
+    /^\[/ { in_section = ($0 == section) }
+    !(in_section && $1 == key) { print }
+  ' "$overrides" > "$overrides.tmp" && mv "$overrides.tmp" "$overrides"
+}
+
+# The bar's style in shell.json, making the user's copy of it if there's none
+layout_style() {
+  local file=$layout
+  [[ -f $file ]] || file=$NEKO_PATH/config/neko/shell.json
+  jq -r '.bar.style // "floating"' "$file" 2> /dev/null
+}
+
+layout_glass() {
+  local layout=$HOME/.config/neko/shell.json
+  [[ -f $layout ]] || layout=$NEKO_PATH/config/neko/shell.json
+  [[ $(jq -r '.bar.glass // false' "$layout" 2> /dev/null) == "true" ]] && echo on || echo off
+}
+
+set_layout_glass() {
+  if [[ ! -f $layout ]]; then
+    mkdir -p "$(dirname "$layout")"
+    cp "$NEKO_PATH/config/neko/shell.json" "$layout"
+  fi
+  jq --indent 2 --argjson glass "$1" '.bar.glass = $glass' "$layout" > "$layout.tmp" && mv "$layout.tmp" "$layout"
+}
+
+set_layout_style() {
+  if [[ ! -f $layout ]]; then
+    mkdir -p "$(dirname "$layout")"
+    cp "$NEKO_PATH/config/neko/shell.json" "$layout"
+  fi
+  jq --indent 2 --arg style "$1" '.bar.style = $style' "$layout" > "$layout.tmp" && mv "$layout.tmp" "$layout"
+}
+
+themed_apps() {
+  echo "${NEKO_THEME_APPS:-}"
+}
+
+set_themed_apps() {
+  local apps=$1
+  if grep -q '^NEKO_THEME_APPS=' "$env_file" 2> /dev/null; then
+    sed -i "s/^NEKO_THEME_APPS=.*/NEKO_THEME_APPS=\"$apps\"/" "$env_file"
+  else
+    printf '\n# Apps that follow neko'"'"'s theme\nNEKO_THEME_APPS="%s"\n' "$apps" >> "$env_file"
+  fi
+}
+
+get() {
+  case $1 in
+    colors)
+      cat "$state/theme.name" 2> /dev/null
+      ;;
+    bar.float)
+      # The bar docks unless an override gives it a margin to float on
+      local margin
+      margin=$(toml_get bar float-margin)
+      (( ${margin:-0} > 0 )) && echo on || echo off
+      ;;
+    bar.style)
+      local margin
+      margin=$(toml_get bar float-margin)
+      if (( ${margin:-0} <= 0 )); then
+        echo docked
+      elif [[ $(layout_style) == "attached" ]]; then
+        echo attached
+      else
+        echo floating
+      fi
+      ;;
+    bar.capsules)
+      [[ $(toml_get bar capsule-alpha) == "0" ]] && echo off || echo on
+      ;;
+    bar.glass)
+      layout_glass
+      ;;
+    app.*)
+      [[ " $(themed_apps) " == *" ${1#app.} "* ]] && echo on || echo off
+      ;;
+    idle.screensaver)
+      jq -r '.idle.screensaver // 150' "$(layout_file)"
+      ;;
+    idle.lock)
+      jq -r '.idle.lock // 300' "$(layout_file)"
+      ;;
+    sleep)
+      neko-toggle-enabled suspend-off && echo off || echo on
+      ;;
+    lid.awake)
+      neko-lid awake status
+      ;;
+    *)
+      echo "Unknown setting: $1" >&2
+      exit 1
+      ;;
+  esac
+}
+
+# The bar layout file in use: yours, or neko's default until you have one
+layout_file() {
+  if [[ -f $layout ]]; then echo "$layout"; else echo "$NEKO_PATH/config/neko/shell.json"; fi
+}
+
+set_value() {
+  local key=$1 value=$2
+  case $key in
+    colors)
+      case $value in
+        material) neko-theme-material > /dev/null ;;
+        *)
+          echo "$value" > "$state/theme.name"
+          neko-session theme > /dev/null
+          ;;
+      esac
+      ;;
+    bar.float)
+      if [[ $value == "on" ]]; then
+        toml_set bar float-margin 6
+      else
+        toml_unset bar float-margin
+      fi
+      ;;
+    bar.style)
+      case $value in
+        docked)
+          # Remember the margin it floated on, for coming back to it
+          local margin
+          margin=$(toml_get bar float-margin)
+          (( ${margin:-0} > 0 )) && toml_set bar float-margin-saved "$margin"
+          toml_unset bar float-margin
+          set_layout_style floating
+          ;;
+        floating | attached)
+          # Keep the margin the bar floats on, or bring back the last one
+          local margin
+          margin=$(toml_get bar float-margin)
+          if (( ${margin:-0} <= 0 )); then
+            margin=$(toml_get bar float-margin-saved)
+            toml_set bar float-margin "${margin:-6}"
+          fi
+          set_layout_style "$value"
+          ;;
+        *)
+          echo "bar.style is docked, floating or attached" >&2
+          exit 1
+          ;;
+      esac
+      ;;
+    bar.capsules)
+      # Capsules sit on a clear bar; without them the bar needs its own background
+      if [[ $value == "off" ]]; then
+        toml_set bar capsule-alpha 0
+        toml_set bar background-alpha 0.55
+      else
+        toml_unset bar capsule-alpha
+        toml_unset bar background-alpha
+      fi
+      ;;
+    bar.glass)
+      [[ $value == "on" ]] && set_layout_glass true || set_layout_glass false
+      ;;
+    app.*)
+      local app=${key#app.} apps
+      apps=" $(themed_apps) "
+      apps=${apps// $app / }
+      if [[ $value == "on" ]]; then
+        apps="$apps $app"
+        set_themed_apps "$(echo $apps)"
+        neko-theme-apps "$app"
+      else
+        set_themed_apps "$(echo $apps)"
+        neko-theme-apps --remove "$app"
+      fi
+      ;;
+    idle.screensaver | idle.lock)
+      [[ $value =~ ^[0-9]+$ ]] || { echo "$key takes seconds (0 for never)" >&2; exit 1; }
+      if [[ ! -f $layout ]]; then
+        mkdir -p "$(dirname "$layout")"
+        cp "$NEKO_PATH/config/neko/shell.json" "$layout"
+      fi
+      jq --indent 2 --arg key "${key#idle.}" --argjson seconds "$value" '.idle[$key] = $seconds' "$layout" > "$layout.tmp" && mv "$layout.tmp" "$layout"
+      ;;
+    sleep)
+      [[ $value == on ]] && neko-toggle suspend-off off || neko-toggle suspend-off on
+      ;;
+    lid.awake)
+      neko-lid awake "$value"
+      neko-lid apply
+      ;;
+    *)
+      echo "Unknown setting: $key" >&2
+      exit 1
+      ;;
+  esac
+}
+
+# Everything the settings window shows, in one read
+json() {
+  local layout=$HOME/.config/neko/shell.json agents=()
+  [[ -f $layout ]] || layout=$NEKO_PATH/config/neko/shell.json
+  for agent in claude codex opencode pi crush grok copilot cursor-agent; do
+    command -v "$agent" > /dev/null && agents+=("$agent")
+  done
+
+  # The rest of the system the settings window drives, each through its own command
+  local text_size power_profile power_profiles charge_limit stay_awake dnd dns weather calendars font bar_layout bar_layouts current_bar name candidate
+  text_size=$(neko-display-text-size 2> /dev/null | sed -n 's/^text size: \([0-9.]*\).*/\1/p')
+  power_profiles=$(neko-powerprofiles-list --active-state 2> /dev/null || true)
+  power_profile=$(awk -F'\t' '$2 == 1 { print $1 }' <<< "$power_profiles")
+  charge_limit=$(neko-battery-limit get 2> /dev/null || true)
+  stay_awake=$(neko-toggle-idle status 2> /dev/null | jq -r '.enabled // false' 2> /dev/null || echo false)
+  dnd=$(neko-shell notifications isDnd 2> /dev/null || true)
+  dns=$(neko-dns 2> /dev/null || true)
+  weather=$(jq -r '.name // ""' "$HOME/.local/state/neko/settings/weather.json" 2> /dev/null || true)
+  calendars=$(neko-calendars list --json 2> /dev/null || echo '[]')
+  font=$(neko-font-current 2> /dev/null || true)
+  bar_layouts=$(neko-bar layout list 2> /dev/null | cut -f1 | jq -Rsc 'split("\n") | map(select(. != ""))' 2> /dev/null || echo '[]')
+  bar_layout=""
+  current_bar=$(jq -S -c '.bar // {}' "$layout" 2> /dev/null)
+  while IFS= read -r name; do
+    candidate=$HOME/.config/neko/bar-layouts/$name.json
+    [[ -f $candidate ]] || candidate=$NEKO_PATH/config/neko/bar-layouts/$name.json
+    [[ -f $candidate ]] || continue
+    if [[ $(jq -S -c '.' "$candidate" 2> /dev/null) == "$current_bar" ]]; then
+      bar_layout=$name
+      break
+    fi
+  done < <(jq -r '.[]' <<< "$bar_layouts")
+
+  jq -n \
+    --arg colors "$(get colors)" \
+    --arg float "$(get bar.float)" \
+    --arg style "$(get bar.style)" \
+    --arg capsules "$(get bar.capsules)" \
+    --arg position "$(jq -r '.bar.position // "top"' "$layout" 2> /dev/null)" \
+    --arg rotation "$(cat "$HOME/.config/neko/wallpaper-rotation" 2> /dev/null)" \
+    --arg apps "$(themed_apps)" \
+    --arg agent "$(neko-default-agent 2> /dev/null)" \
+    --arg agents "${agents[*]}" \
+    --arg glass "$(get bar.glass)" \
+    --arg barLayout "$bar_layout" \
+    --argjson barLayouts "${bar_layouts:-[]}" \
+    --arg font "$font" \
+    --arg textSize "$text_size" \
+    --arg powerProfile "$power_profile" \
+    --arg powerProfiles "$(cut -f1 <<< "$power_profiles")" \
+    --arg chargeLimit "$charge_limit" \
+    --arg stayAwake "$stay_awake" \
+    --arg dnd "$dnd" \
+    --arg dns "$dns" \
+    --arg weather "$weather" \
+    --argjson calendars "${calendars:-[]}" \
+    '{
+      colors: $colors,
+      barFloat: ($float == "on"),
+      barStyle: $style,
+      barCapsules: ($capsules == "on"),
+      barPosition: $position,
+      rotation: (if $rotation == "" then "off" else $rotation end),
+      apps: ($apps | split(" ") | map(select(. != ""))),
+      agent: $agent,
+      agents: ($agents | split(" ") | map(select(. != ""))),
+      barGlass: ($glass == "on"),
+      barLayout: $barLayout,
+      barLayouts: $barLayouts,
+      font: $font,
+      textSize: ($textSize | tonumber? // 0),
+      powerProfile: $powerProfile,
+      powerProfiles: ($powerProfiles | split("\n") | map(select(. != ""))),
+      chargeLimit: ($chargeLimit | tonumber? // 0),
+      stayAwake: ($stayAwake == "true"),
+      dnd: ($dnd == "on"),
+      dns: $dns,
+      weather: $weather,
+      calendars: $calendars
+    }'
+}
+
+case ${1:-} in
+  # The window, on a tab when one's named
+  "" | appearance | bar | widgets | clock | wallpaper | system | calendars | apps)
+    neko-shell shell summon neko.settings "{\"tab\":\"${1:-appearance}\"}" >/dev/null
+    ;;
+  json) json ;;
+  get) get "$2" ;;
+  is)
+    value=$(get "$2") || exit 1
+    [[ $value == "$3" ]]
+    ;;
+  set) set_value "$2" "$3" ;;
+  toggle)
+    if [[ $(get "$2") == "on" ]]; then
+      set_value "$2" off
+    else
+      set_value "$2" on
+    fi
+    ;;
+  *)
+    echo "Usage: neko-settings <get|is|set|toggle> <key> [value]" >&2
+    exit 1
+    ;;
+esac

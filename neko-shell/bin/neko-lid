@@ -1,0 +1,43 @@
+#!/bin/bash
+
+# neko:summary=Turn the laptop screen off while the lid is closed, and keep the laptop working with it closed if asked
+# neko:args=apply | awake [on|off|toggle|status]
+
+# Manual override unit (allows staying awake with lid closed even on battery).
+# AC power automatically manages its own inhibitor (neko-ac-lid-awake) inside neko-power-sync.
+AWAKE_UNIT=neko-lid-awake
+
+awake_on() {
+  systemctl --user is-active --quiet "$AWAKE_UNIT.service" && return 0
+  systemd-run --user --quiet --collect --unit="$AWAKE_UNIT" \
+    systemd-inhibit --what=handle-lid-switch --who=neko --why="Keep working with the lid closed" --mode=block sleep infinity
+}
+
+awake_off() {
+  systemctl --user stop "$AWAKE_UNIT.service" 2> /dev/null
+  return 0
+}
+
+if [[ $1 == "awake" ]]; then
+  case ${2:-status} in
+    on) awake_on ;;
+    off) awake_off ;;
+    toggle) if systemctl --user is-active --quiet "$AWAKE_UNIT.service"; then awake_off; else awake_on; fi ;;
+    status)
+      if systemctl --user is-active --quiet "$AWAKE_UNIT.service" || systemctl --user is-active --quiet neko-ac-lid-awake.service; then
+        echo on
+      else
+        echo off
+      fi
+      ;;
+    *) echo "Usage: neko-lid awake [on|off|toggle|status]" >&2; exit 1 ;;
+  esac
+  exit
+fi
+
+if [[ $1 != "apply" ]]; then
+  echo "Usage: neko-lid apply | awake [on|off|toggle|status]" >&2
+  exit 1
+fi
+
+exec neko-power-sync --lid-event

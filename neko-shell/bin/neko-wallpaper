@@ -1,0 +1,154 @@
+#!/bin/bash
+
+# neko:summary=Pick, randomize or rotate the wallpaper
+# neko:args=<pick|random|set <image>|auto <minutes|off>|warm|status>
+# neko:examples=neko-wallpaper pick|neko-wallpaper random|neko-wallpaper auto 30|neko-wallpaper auto off
+
+# Wallpapers come from NEKO_WALLPAPER_DIR (default ~/Pictures/wallpapers).
+# While the Material theme is active, every new wallpaper re-themes neko from
+# its colors. Rotation runs as a systemd user timer, re-armed by
+# neko-session start after a reboot.
+
+if [[ -f $HOME/.config/neko/env ]]; then
+  set -a
+  source "$HOME/.config/neko/env"
+  set +a
+fi
+
+NEKO_PATH=${NEKO_PATH:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)}
+[[ ":$PATH:" != *":$NEKO_PATH/bin:"* ]] && export PATH="$NEKO_PATH/bin:$PATH"
+
+dir=${NEKO_WALLPAPER_DIR:-$HOME/Pictures/wallpapers}
+state=$HOME/.local/state/neko
+rotation_file=$HOME/.config/neko/wallpaper-rotation
+seen_file=$state/wallpaper-seen
+unit=neko-wallpaper-rotate
+
+current() {
+  readlink -f "$state/current/background" 2> /dev/null
+}
+
+# Qt reads WebP only through qt6-imageformats
+wallpapers() {
+  local pattern='\.(jpe?g|png)$'
+  if [[ -f /usr/lib/qt6/plugins/imageformats/libqwebp.so ]]; then
+    pattern='\.(jpe?g|png|webp)$'
+  fi
+  find -L "$dir" -maxdepth 2 -type f -regextype posix-extended -iregex ".*$pattern" | sort
+}
+
+set_wallpaper() {
+  local image
+  image=$(realpath "$1")
+  if [[ ! -f $image ]]; then
+    echo "No image at $1" >&2
+    exit 1
+  fi
+
+  neko-theme-bg-set "$image"
+  if [[ $(cat "$state/current/theme.name" 2> /dev/null) == "material" ]]; then
+    neko-theme-material "$image" > /dev/null
+  fi
+  neko-hook wallpaper-set "$image"
+}
+
+pick() {
+  local choice
+  choice=$(neko-menu-images --selected "$(current)" --lazy-thumbnails --filterable "$dir")
+  if [[ -n $choice ]]; then
+    set_wallpaper "$choice"
+  fi
+}
+
+random_wallpaper() {
+  local now choice pool
+  now=$(current)
+  pool=$(wallpapers)
+  if [[ -z $pool ]]; then
+    echo "No wallpapers in $dir" >&2
+    exit 1
+  fi
+
+  mkdir -p "$state"
+  if [[ -s $seen_file ]]; then
+    choice=$(printf '%s\n' "$pool" | grep -vxF "$now" | grep -vxFf "$seen_file" | shuf -n 1)
+  fi
+  if [[ -z $choice ]]; then
+    : > "$seen_file"
+    choice=$(printf '%s\n' "$pool" | grep -vxF "$now" | shuf -n 1)
+  fi
+  if [[ -z $choice ]]; then
+    choice=$(printf '%s\n' "$pool" | shuf -n 1)
+  fi
+
+  printf '%s\n' "$choice" >> "$seen_file"
+  set_wallpaper "$choice"
+}
+
+# A transient timer carrying the environment the commands need
+arm_rotation() {
+  local minutes=$1
+  systemctl --user stop "$unit.timer" "$unit.service" &> /dev/null
+  systemctl --user reset-failed "$unit.timer" "$unit.service" &> /dev/null || true
+  systemd-run --user --quiet --unit="$unit" \
+    --on-active="${minutes}m" --on-unit-active="${minutes}m" \
+    --setenv=NEKO_PATH="$NEKO_PATH" --setenv=PATH="$NEKO_PATH/bin:$PATH" \
+    --setenv=NEKO_QUICKSHELL="${NEKO_QUICKSHELL:-quickshell}" \
+    --setenv=NEKO_WALLPAPER_DIR="$dir" \
+    --setenv=WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
+    --setenv=HYPRLAND_INSTANCE_SIGNATURE="$HYPRLAND_INSTANCE_SIGNATURE" \
+    "$NEKO_PATH/bin/neko-wallpaper" random
+}
+
+auto() {
+  case $1 in
+    off)
+      systemctl --user stop "$unit.timer" &> /dev/null
+      rm -f "$rotation_file"
+      echo "Wallpaper rotation off"
+      ;;
+    resume)
+      if [[ -f $rotation_file ]]; then
+        arm_rotation "$(cat "$rotation_file")"
+      fi
+      ;;
+    '' | *[!0-9]*)
+      echo "Usage: neko-wallpaper auto <minutes|off>" >&2
+      exit 1
+      ;;
+    *)
+      mkdir -p "$(dirname "$rotation_file")"
+      echo "$1" > "$rotation_file"
+      arm_rotation "$1"
+      echo "New wallpaper every $1 minutes"
+      ;;
+  esac
+}
+
+# Build the picker's list and thumbnails ahead of time, quietly, so it never
+# opens on a cold cache (which shows full-size originals while it catches up)
+warm() {
+  nice -n 19 ionice -c 3 neko-menu-images --cache-only "$dir" > /dev/null 2>&1
+}
+
+status() {
+  echo "wallpaper: $(current)"
+  if [[ -f $rotation_file ]] && systemctl --user is-active --quiet "$unit.timer"; then
+    echo "rotation: every $(cat "$rotation_file") minutes"
+  else
+    echo "rotation: off"
+  fi
+}
+
+case $1 in
+  pick) pick ;;
+  random) random_wallpaper ;;
+  set) set_wallpaper "$2" ;;
+  auto) auto "$2" ;;
+  warm) warm ;;
+  status) status ;;
+  *)
+    echo "Usage: neko-wallpaper <pick|random|set <image>|auto <minutes|off>|warm|status>" >&2
+    exit 1
+    ;;
+esac
