@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Roblox (Sober - RTX 4060)
+GenericName=Roblox Player (NVIDIA dGPU)
+Comment=Play, chat & explore on Roblox using NVIDIA RTX 4060
+Icon=/home/evie/.local/share/flatpak/exports/share/icons/hicolor/scalable/apps/org.vinegarhq.Sober.svg
+Keywords=roblox;sober;nvidia;rtx;dgpu;game;gaming;
+Categories=GNOME;GTK;Game;
+Terminal=false
+PrefersNonDefaultGPU=true
+SingleMainWindow=true
+StartupWMClass=org.vinegarhq.Sober
+Exec=/home/evie/.local/bin/roblox-dgpu %u

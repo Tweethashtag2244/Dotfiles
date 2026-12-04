@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Moonfin
+Exec=/home/evie/.local/bin/moonfin %U
+Icon=org.moonfin.linux
+Categories=AudioVideo;Video;
+Comment=Jellyfin & Emby media client
+Terminal=false
+StartupWMClass=org.moonfin.linux
+MimeType=x-scheme-handler/moonfin;

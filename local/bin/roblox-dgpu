@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Launch Roblox (Sober) explicitly on the NVIDIA RTX 4060 dGPU (PRIME offload).
+export XDG_DATA_DIRS="/home/evie/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+# Ensure /dev/nvidia-modeset exists on the host before Flatpak enters bwrap
+# (Flatpak cannot run setuid nvidia-modprobe inside the sandbox; without
+# /dev/nvidia-modeset, Vulkan WSI fails with VK_ERROR_UNKNOWN on PRIME).
+if [[ ( ! -e /dev/nvidia-modeset || ! -e /dev/nvidia0 || ! -e /dev/nvidiactl ) && -x /usr/bin/nvidia-modprobe ]]; then
+  /usr/bin/nvidia-modprobe -m -c0 || true
+fi
+
+# Strip empty arguments (some launchers pass "" for %u, which crashes Sober's URI parser)
+args=()
+for arg in "$@"; do
+  [[ -n "$arg" ]] && args+=("$arg")
+done
+
+exec /usr/bin/flatpak run \
+  --branch=stable \
+  --arch=x86_64 \
+  --command=sober \
+  --env=VK_DRIVER_FILES=/usr/lib/x86_64-linux-gnu/GL/vulkan/icd.d/nvidia_icd.json \
+  --env=__EGL_VENDOR_LIBRARY_FILENAMES=/usr/lib/x86_64-linux-gnu/GL/glvnd/egl_vendor.d/10_nvidia.json \
+  --env=__GLX_VENDOR_LIBRARY_NAME=nvidia \
+  --env=__NV_PRIME_RENDER_OFFLOAD=1 \
+  --env=__VK_LAYER_NV_optimus=NVIDIA_only \
+  --env=LIBVA_DRIVER_NAME=nvidia \
+  --unset-env=VK_LOADER_LAYERS_DISABLE \
+  --unset-env=CUDA_VISIBLE_DEVICES \
+  org.vinegarhq.Sober "${args[@]}"

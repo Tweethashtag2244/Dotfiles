@@ -1,0 +1,7 @@
+#!/bin/sh
+# Keep Moonfin's embedded libmpv/ffmpeg on the AMD Radeon 780M iGPU (VA-API)
+# so CUDA/NVDEC probing never wakes the NVIDIA RTX 4060 out of D3cold.
+export CUDA_VISIBLE_DEVICES=""
+export LIBVA_DRIVER_NAME=radeonsi
+export VDPAU_DRIVER=radeonsi
+exec /usr/bin/moonfin "$@"

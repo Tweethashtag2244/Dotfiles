@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Launch Roblox (Sober) on AMD Radeon 780M iGPU by default (keeps RTX 4060 in D3cold).
+export XDG_DATA_DIRS="/home/evie/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+# Strip empty arguments (some launchers pass "" for %u, which crashes Sober's URI parser)
+args=()
+for arg in "$@"; do
+  [[ -n "$arg" ]] && args+=("$arg")
+done
+
+exec /usr/bin/flatpak run \
+  --branch=stable \
+  --arch=x86_64 \
+  --command=sober \
+  --env=VK_DRIVER_FILES=/usr/lib/x86_64-linux-gnu/GL/vulkan/icd.d/radeon_icd.x86_64.json \
+  --env=__EGL_VENDOR_LIBRARY_FILENAMES=/usr/lib/x86_64-linux-gnu/GL/glvnd/egl_vendor.d/50_mesa.json \
+  --env=__GLX_VENDOR_LIBRARY_NAME=mesa \
+  --env=VK_LOADER_LAYERS_DISABLE=VK_LAYER_NV_optimus,VK_LAYER_NV_present \
+  --env=CUDA_VISIBLE_DEVICES= \
+  org.vinegarhq.Sober "${args[@]}"
